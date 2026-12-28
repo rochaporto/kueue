@@ -1,0 +1,28 @@
+title: Walltime Policies and Workload Execution-Time UX
+kep-number: NNNN
+authors:
+  - "@rochaporto"
+status: provisional
+creation-date: 2026-12-28
+reviewers:
+  - TBD
+approvers:
+  - TBD
+
+see-also:
+  - "/keps/3125-maximum-execution-time"
+
+stage: alpha
+latest-milestone: TBD
+milestone:
+  alpha: TBD
+  beta: TBD
+  stable: TBD
+
+feature-gates:
+  - name: WalltimePolicy
+disable-supported: true
+
+metrics:
+  - kueue_workload_walltime_remaining_seconds
+  - kueue_walltime_policy_decisions_total
