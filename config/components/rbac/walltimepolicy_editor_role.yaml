@@ -1,0 +1,27 @@
+# permissions for end users to edit walltimepolicies.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: walltimepolicy-editor-role
+  labels:
+    rbac.kueue.x-k8s.io/role: "walltimepolicy-editor"
+    rbac.kueue.x-k8s.io/batch-admin: "true"
+rules:
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies/status
+  verbs:
+  - get

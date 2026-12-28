@@ -46,10 +46,10 @@ var _ admission.Defaulter[*kueue.WalltimePolicy] = &WalltimePolicyWebhook{}
 
 func (w *WalltimePolicyWebhook) Default(_ context.Context, wp *kueue.WalltimePolicy) error {
 	if wp.Spec.EnforcementMode == nil {
-		wp.Spec.EnforcementMode = ptr.To(kueue.EnforcementModeEnforce)
+		wp.Spec.EnforcementMode = new(kueue.EnforcementModeEnforce)
 	}
 	if wp.Spec.Duration != nil && wp.Spec.Duration.OverridePartitionMax == nil {
-		wp.Spec.Duration.OverridePartitionMax = ptr.To(kueue.PartitionMaxOverrideNever)
+		wp.Spec.Duration.OverridePartitionMax = new(kueue.PartitionMaxOverrideNever)
 	}
 	return nil
 }

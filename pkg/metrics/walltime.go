@@ -27,6 +27,9 @@ var (
 	// WorkloadWalltimeRemainingSeconds tracks the remaining execution time (in seconds)
 	// for admitted workloads with a maximumExecutionTimeSeconds limit, powering Alertmanager
 	// pre-expiry rules and dashboards.
+	//
+	// +metricsdoc:group=walltime
+	// +metricsdoc:labels=namespace="the namespace of the Workload",localqueue="the name of the LocalQueue",clusterqueue="the name of the ClusterQueue",workload="the name of the Workload"
 	WorkloadWalltimeRemainingSeconds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
@@ -38,6 +41,9 @@ var (
 
 	// WalltimeInFlightCommittedResourceSeconds tracks live in-flight committed resource-seconds
 	// (GrpTRESRunMins) per WalltimePolicy scope and resource.
+	//
+	// +metricsdoc:group=walltime
+	// +metricsdoc:labels=scope="the canonical WalltimePolicy target scope key (for example `LocalQueue/team-a/h100`)",resource="the resource name"
 	WalltimeInFlightCommittedResourceSeconds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
@@ -49,6 +55,9 @@ var (
 
 	// WalltimePolicyDecisionsTotal counts Audit and Enforce WalltimePolicy decisions
 	// (defaults, rejections, conflicts, and in-flight holds).
+	//
+	// +metricsdoc:group=walltime
+	// +metricsdoc:labels=policy="the name of the governing WalltimePolicy",mode="the enforcement mode (`Audit` or `Enforce`)",action="the decision action (`default`, `reject`, `warn`, `conflict`, or `hold`)",reason="the decision reason"
 	WalltimePolicyDecisionsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: constants.KueueName,

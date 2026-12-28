@@ -60,7 +60,7 @@ Once `kueue_walltime_policy_decisions_total{policy="cq-h100-audit",mode="Audit"}
 
 ## 2. Configure Hierarchical Policies (`Cohort`, `ClusterQueue`, `LocalQueue`, QoS)
 
-You can layer policies across your queue hierarchy and allow privileged `WorkloadPriorityClass` tiers to override the `ClusterQueue` partition ceiling (`overridePartitionMax: true`, equivalent to Slurm `OverPartQOS`):
+You can layer policies across your queue hierarchy and allow privileged `WorkloadPriorityClass` tiers to override the `ClusterQueue` partition ceiling (`overridePartitionMax: Allow`, equivalent to Slurm `OverPartQOS`):
 
 ```yaml
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -137,7 +137,7 @@ Avoid creating two policies (via `targetRef` or `targetSelector`) that match the
 
 ## 3. Configure Pre-Expiry Alerts with Prometheus & Alertmanager
 
-Kueue emits `WalltimeExpiringSoon` Kubernetes Events automatically when `warningLeadTime` is set. To route external notifications (Slack, email, PagerDuty, webhooks), add a Prometheus alerting rule on `kueue_workload_walltime_remaining_seconds`:
+Kueue emits `WalltimeExpiringSoon` Kubernetes Events automatically when `duration.warningLeadTimeSeconds` is set. To route external notifications (Slack, email, PagerDuty, webhooks), add a Prometheus alerting rule on `kueue_workload_walltime_remaining_seconds`:
 
 ```yaml
 groups:
@@ -157,11 +157,11 @@ groups:
 
 | Slurm Configuration | Kueue `WalltimePolicy` Configuration |
 | :--- | :--- |
-| `PartitionName=h100 DefaultTime=04:00:00 MaxTime=2-00:00:00` | `targetRef: {kind: ClusterQueue, name: h100}` with `duration.default: 4h`, `duration.max: 48h` |
-| `sacctmgr modify qos high set MaxWall=3-00:00:00 Flags=OverPartQOS` | `targetRef: {kind: WorkloadPriorityClass, name: high}` with `duration.max: 72h`, `duration.overridePartitionMax: true` |
-| `sacctmgr modify account team-a set MaxTRESMins=gres/gpu=23040` | `targetRef: {kind: LocalQueue, namespace: team-a, name: h100}` with `maxPerJob: {"nvidia.com/gpu": "384h"}` |
-| `sacctmgr modify account team-a set GrpTRESRunMins=gres/gpu=122880` | `targetRef: {kind: LocalQueue, namespace: team-a, name: h100}` with `inFlightLimit: {"nvidia.com/gpu": "2048h"}` |
-| `OverTimeLimit=5` | `duration.gracePeriod: 5m` (validates `PodSpec.terminationGracePeriodSeconds <= 300`) |
+| `PartitionName=h100 DefaultTime=04:00:00 MaxTime=2-00:00:00` | `targetRef: {kind: ClusterQueue, name: h100}` with `duration.defaultSeconds: 14400`, `duration.maxSeconds: 172800` |
+| `sacctmgr modify qos high set MaxWall=3-00:00:00 Flags=OverPartQOS` | `targetRef: {kind: WorkloadPriorityClass, name: high}` with `duration.maxSeconds: 259200`, `duration.overridePartitionMax: Allow` |
+| `sacctmgr modify account team-a set MaxTRESMins=gres/gpu=23040` | `targetRef: {kind: LocalQueue, namespace: team-a, name: h100}` with `maxPerJob: [{name: "nvidia.com/gpu", limitSeconds: 1382400}]` |
+| `sacctmgr modify account team-a set GrpTRESRunMins=gres/gpu=122880` | `targetRef: {kind: LocalQueue, namespace: team-a, name: h100}` with `inFlightLimit: [{name: "nvidia.com/gpu", limitSeconds: 7372800}]` |
+| `OverTimeLimit=5` | `duration.gracePeriodSeconds: 300` (validates `PodSpec.terminationGracePeriodSeconds <= 300`) |
 
 ## 5. Rollback & Kill Switch
 

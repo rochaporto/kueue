@@ -23,8 +23,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -43,17 +41,17 @@ func TestJobWebhookWalltimePolicy(t *testing.T) {
 	lq := utiltestingapi.MakeLocalQueue("h100", "default").ClusterQueue("cq-h100").Obj()
 	cq := utiltestingapi.MakeClusterQueue("cq-h100").Obj()
 	policy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "lq-h100-policy"},
+		Name: "lq-h100-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: ptr.To("default"),
+				Namespace: new("default"),
 				Name:      "h100",
 			},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds: ptr.To[int32](4 * 3600),
-				MaxSeconds:     ptr.To[int32](24 * 3600),
+				DefaultSeconds: new(int32(4 * 3600)),
+				MaxSeconds:     new(int32(24 * 3600)),
 			},
 			MaxPerJob: []kueue.ResourceTimeLimit{
 				{Name: "nvidia.com/gpu", LimitSeconds: 64 * 3600},
@@ -80,11 +78,11 @@ func TestJobWebhookWalltimePolicy(t *testing.T) {
 			lbls[constants.WalltimeLabel] = walltimeLabel
 		}
 		return &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "default", Labels: lbls},
+			Name: "train", Namespace: "default", Labels: lbls,
 			Spec: batchv1.JobSpec{
-				Suspend:     ptr.To(true),
-				Parallelism: ptr.To[int32](1),
-				Completions: ptr.To[int32](1),
+				Suspend:     new(true),
+				Parallelism: new(int32(1)),
+				Completions: new(int32(1)),
 				Template: corev1.PodTemplateSpec{
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{

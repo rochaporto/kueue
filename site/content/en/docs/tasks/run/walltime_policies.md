@@ -46,13 +46,13 @@ Do not set both `kueue.x-k8s.io/walltime` and `kueue.x-k8s.io/max-exec-time-seco
 
 ## 2. Understanding Admission Feedback
 
-- **Default walltime injected**: If you omit the walltime label and your queue has an enforced `duration.default`, `kubectl apply` succeeds with an admission warning showing the applied default and maximum:
+- **Default walltime injected**: If you omit the walltime label and your queue has an enforced `duration.defaultSeconds`, `kubectl apply` succeeds with an admission warning showing the applied default and maximum:
   ```text
   Warning: no walltime specified; applied default 4h (14400s) from LocalQueue policy team-ml-research-h100 (max: 48h).
   ```
-- **Static ceiling exceeded (`duration.max` or `maxPerJob`)**: `kubectl apply` is rejected immediately with the governing policy name and limit:
+- **Static ceiling exceeded (`duration.maxSeconds` or `maxPerJob`)**: `kubectl apply` is rejected immediately with the governing policy name and limit:
   ```text
-  Error from server (Forbidden): admission webhook denied the request: requested 72h exceeds effective max 48h (LocalQueue policy team-ml-research-h100; use a QoS with overridePartitionMax=true or shorten walltime)
+  Error from server (Forbidden): admission webhook denied the request: requested 72h exceeds effective max 48h (LocalQueue policy team-ml-research-h100; use a QoS with overridePartitionMax=Allow or shorten walltime)
   ```
 - **In-flight quota wait (`inFlightLimit`)**: If your team's currently running jobs already fill the `inFlightLimit`, your workload stays queued (without pinning GPUs) until running workloads complete or burn down enough remaining time:
   ```bash
@@ -69,7 +69,7 @@ Once your workload is admitted, inspect its static expiry timestamp (`status.exp
 kubectl get workload -n team-ml-research -o custom-columns=NAME:.metadata.name,EXPIRES_AT:.status.expiresAt
 ```
 
-When the remaining execution time drops to the policy's `warningLeadTime`, Kueue emits a `WalltimeExpiringSoon` Warning Event on both the `Workload` and your job/Pod/Notebook:
+When the remaining execution time drops to the policy's `duration.warningLeadTimeSeconds`, Kueue emits a `WalltimeExpiringSoon` Warning Event on both the `Workload` and your job/Pod/Notebook:
 
 ```bash
 kubectl get events -n team-ml-research --field-selector reason=WalltimeExpiringSoon

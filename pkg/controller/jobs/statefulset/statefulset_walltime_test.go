@@ -22,7 +22,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -47,16 +46,14 @@ func TestStatefulSetWalltimeImmutabilityAndSync(t *testing.T) {
 
 	makeSTS := func(wt string, readyReplicas int32) *appsv1.StatefulSet {
 		return &appsv1.StatefulSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "sts-train",
-				Namespace: "default",
-				Labels: map[string]string{
-					constants.QueueLabel:    "lq-1",
-					constants.WalltimeLabel: wt,
-				},
+			Name:      "sts-train",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.QueueLabel:    "lq-1",
+				constants.WalltimeLabel: wt,
 			},
 			Spec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To[int32](1),
+				Replicas: new(int32(1)),
 				Template: corev1.PodTemplateSpec{
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: "c", Image: "busybox"}},

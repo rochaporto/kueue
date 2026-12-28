@@ -303,13 +303,13 @@ func ResolveEffectivePolicy(policies []*kueue.WalltimePolicy, hierarchy TargetHi
 			if d.MaxSeconds != nil && *d.MaxSeconds > 0 {
 				dur := time.Duration(*d.MaxSeconds) * time.Second
 				if mode == kueue.EnforcementModeEnforce {
-					if !(item.target.Kind == kueue.PolicyTargetKindClusterQueue && overridePartitionMax) {
+					if item.target.Kind != kueue.PolicyTargetKindClusterQueue || !overridePartitionMax {
 						if eff.Max == nil || dur < eff.Max.Duration {
 							eff.Max = &BoundDuration{Duration: dur, Source: src}
 						}
 					}
 				} else {
-					if !(item.target.Kind == kueue.PolicyTargetKindClusterQueue && (overridePartitionMax || auditOverridePartitionMax)) {
+					if item.target.Kind != kueue.PolicyTargetKindClusterQueue || (!overridePartitionMax && !auditOverridePartitionMax) {
 						if eff.AuditMax == nil || dur < eff.AuditMax.Duration {
 							eff.AuditMax = &BoundDuration{Duration: dur, Source: src}
 						}
@@ -556,7 +556,7 @@ func ValidateStaticLimits(
 			res.Errors = append(res.Errors, field.Forbidden(
 				labelPath,
 				fmt.Sprintf(
-					"requested %s exceeds effective max %s (%s policy %s; use a QoS with overridePartitionMax=true or shorten walltime)",
+					"requested %s exceeds effective max %s (%s policy %s; use a QoS with overridePartitionMax=Allow or shorten walltime)",
 					FormatDuration(reqDur),
 					FormatDuration(eff.Max.Duration),
 					eff.Max.Source.TargetKind,

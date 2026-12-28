@@ -25,34 +25,32 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 )
 
 func TestParseWalltimeDuration(t *testing.T) {
-	tests := []struct {
-		name    string
+	tests := map[string]struct {
 		raw     string
 		want    int32
 		wantErr bool
 	}{
-		{name: "hours", raw: "10h", want: 36000},
-		{name: "days", raw: "3d", want: 259200},
-		{name: "compound hours and minutes", raw: "1h30m", want: 5400},
-		{name: "compound days and hours", raw: "2d12h", want: 216000},
-		{name: "seconds", raw: "90s", want: 90},
-		{name: "zero rejected", raw: "0h", wantErr: true},
-		{name: "negative rejected", raw: "-4h", wantErr: true},
-		{name: "empty rejected", raw: "", wantErr: true},
-		{name: "missing unit rejected", raw: "120", wantErr: true},
-		{name: "unsupported unit rejected", raw: "2w", wantErr: true},
-		{name: "int32 overflow rejected", raw: "30000d", wantErr: true},
+		"hours":                      {raw: "10h", want: 36000},
+		"days":                       {raw: "3d", want: 259200},
+		"compound hours and minutes": {raw: "1h30m", want: 5400},
+		"compound days and hours":    {raw: "2d12h", want: 216000},
+		"seconds":                    {raw: "90s", want: 90},
+		"zero rejected":              {raw: "0h", wantErr: true},
+		"negative rejected":          {raw: "-4h", wantErr: true},
+		"empty rejected":             {raw: "", wantErr: true},
+		"missing unit rejected":      {raw: "120", wantErr: true},
+		"unsupported unit rejected":  {raw: "2w", wantErr: true},
+		"int32 overflow rejected":    {raw: "30000d", wantErr: true},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			got, err := ParseWalltimeDuration(tc.raw)
 			if tc.wantErr {
 				if err == nil {
@@ -73,11 +71,9 @@ func TestParseWalltimeDuration(t *testing.T) {
 func TestParseObjectWalltimeLabels(t *testing.T) {
 	t.Run("dual label conflict rejected", func(t *testing.T) {
 		job := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: map[string]string{
-					controllerconstants.WalltimeLabel:           "12h",
-					controllerconstants.MaxExecTimeSecondsLabel: "43200",
-				},
+			Labels: map[string]string{
+				controllerconstants.WalltimeLabel:           "12h",
+				controllerconstants.MaxExecTimeSecondsLabel: "43200",
 			},
 		}
 		_, _, err := ParseObjectWalltimeLabels(job)
@@ -88,10 +84,8 @@ func TestParseObjectWalltimeLabels(t *testing.T) {
 
 	t.Run("human readable walltime parsed", func(t *testing.T) {
 		job := &batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Labels: map[string]string{
-					controllerconstants.WalltimeLabel: "12h",
-				},
+			Labels: map[string]string{
+				controllerconstants.WalltimeLabel: "12h",
 			},
 		}
 		secs, src, err := ParseObjectWalltimeLabels(job)
@@ -106,62 +100,62 @@ func TestParseObjectWalltimeLabels(t *testing.T) {
 
 func TestResolveEffectivePolicy_PrecedenceAndOverPartQOS(t *testing.T) {
 	cohortPolicy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "root-cohort-policy"},
+		Name: "root-cohort-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindCohort, Name: "root"},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds: ptr.To[int32](2 * 3600),
-				MaxSeconds:     ptr.To[int32](96 * 3600),
+				DefaultSeconds: new(int32(2 * 3600)),
+				MaxSeconds:     new(int32(96 * 3600)),
 			},
 		},
 	}
 	cqPolicy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cq-h100-policy"},
+		Name: "cq-h100-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "h100-training"},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds: ptr.To[int32](4 * 3600),
-				MaxSeconds:     ptr.To[int32](48 * 3600),
+				DefaultSeconds: new(int32(4 * 3600)),
+				MaxSeconds:     new(int32(48 * 3600)),
 			},
 		},
 	}
 	lqPolicy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "lq-team-a-policy"},
+		Name: "lq-team-a-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: ptr.To("team-a"),
+				Namespace: new("team-a"),
 				Name:      "h100-training",
 			},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds:         ptr.To[int32](6 * 3600),
-				MaxSeconds:             ptr.To[int32](72 * 3600),
-				GracePeriodSeconds:     ptr.To[int32](5 * 60),
-				WarningLeadTimeSeconds: ptr.To[int32](30 * 60),
+				DefaultSeconds:         new(int32(6 * 3600)),
+				MaxSeconds:             new(int32(72 * 3600)),
+				GracePeriodSeconds:     new(int32(5 * 60)),
+				WarningLeadTimeSeconds: new(int32(30 * 60)),
 			},
 		},
 	}
 	qosNormal := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "qos-standard-policy"},
+		Name: "qos-standard-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindWorkloadPriorityClass, Name: "standard"},
 			Duration: &kueue.DurationLimits{
-				MaxSeconds: ptr.To[int32](72 * 3600),
+				MaxSeconds: new(int32(72 * 3600)),
 			},
 		},
 	}
 	qosOverPart := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "qos-high-policy"},
+		Name: "qos-high-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindWorkloadPriorityClass, Name: "high"},
 			Duration: &kueue.DurationLimits{
-				MaxSeconds:           ptr.To[int32](72 * 3600),
-				OverridePartitionMax: ptr.To(kueue.PartitionMaxOverrideAllow),
+				MaxSeconds:           new(int32(72 * 3600)),
+				OverridePartitionMax: new(kueue.PartitionMaxOverrideAllow),
 			},
 		},
 	}
@@ -208,7 +202,7 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 			Count: 1,
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
-					TerminationGracePeriodSeconds: ptr.To[int64](300),
+					TerminationGracePeriodSeconds: new(int64(300)),
 					Containers: []corev1.Container{{
 						Name: "leader",
 						Resources: corev1.ResourceRequirements{
@@ -225,7 +219,7 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 			Count: 3,
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
-					TerminationGracePeriodSeconds: ptr.To[int64](600),
+					TerminationGracePeriodSeconds: new(int64(600)),
 					Containers: []corev1.Container{{
 						Name: "worker",
 						Resources: corev1.ResourceRequirements{
@@ -241,9 +235,9 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 
 	t.Run("Enforce rejects MaxPerJob and GracePeriod violations", func(t *testing.T) {
 		policy := &kueue.WalltimePolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "lq-enforce"},
+			Name: "lq-enforce",
 			Spec: kueue.WalltimePolicySpec{
-				EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+				EnforcementMode: new(kueue.EnforcementModeEnforce),
 				TargetSelector: &kueue.PolicyTargetSelector{
 					Kind: kueue.PolicyTargetKindLocalQueue,
 					LabelSelector: metav1.LabelSelector{
@@ -251,9 +245,9 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 					},
 				},
 				Duration: &kueue.DurationLimits{
-					DefaultSeconds:     ptr.To[int32](4 * 3600),
-					MaxSeconds:         ptr.To[int32](72 * 3600),
-					GracePeriodSeconds: ptr.To[int32](5 * 60),
+					DefaultSeconds:     new(int32(4 * 3600)),
+					MaxSeconds:         new(int32(72 * 3600)),
+					GracePeriodSeconds: new(int32(5 * 60)),
 				},
 				MaxPerJob: []kueue.ResourceTimeLimit{
 					{Name: "nvidia.com/gpu", LimitSeconds: 384 * 3600},
@@ -278,17 +272,17 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 
 	t.Run("Audit never rejects and emits [Audit] warnings", func(t *testing.T) {
 		policy := &kueue.WalltimePolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "lq-audit"},
+			Name: "lq-audit",
 			Spec: kueue.WalltimePolicySpec{
-				EnforcementMode: ptr.To(kueue.EnforcementModeAudit),
+				EnforcementMode: new(kueue.EnforcementModeAudit),
 				TargetRef: &kueue.PolicyTargetReference{
 					Kind:      kueue.PolicyTargetKindLocalQueue,
-					Namespace: ptr.To("team-a"),
+					Namespace: new("team-a"),
 					Name:      "lq-1",
 				},
 				Duration: &kueue.DurationLimits{
-					DefaultSeconds: ptr.To[int32](4 * 3600),
-					MaxSeconds:     ptr.To[int32](24 * 3600),
+					DefaultSeconds: new(int32(4 * 3600)),
+					MaxSeconds:     new(int32(24 * 3600)),
 				},
 				MaxPerJob: []kueue.ResourceTimeLimit{
 					{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
@@ -319,13 +313,13 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 
 	t.Run("Overlapping policies trigger PolicyConflict fail-closed", func(t *testing.T) {
 		p1 := &kueue.WalltimePolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "p1"},
+			Name: "p1",
 			Spec: kueue.WalltimePolicySpec{
-				TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: ptr.To("team-a"), Name: "lq-1"},
+				TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: new("team-a"), Name: "lq-1"},
 			},
 		}
 		p2 := &kueue.WalltimePolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "p2"},
+			Name: "p2",
 			Spec: kueue.WalltimePolicySpec{
 				TargetSelector: &kueue.PolicyTargetSelector{
 					Kind:          kueue.PolicyTargetKindLocalQueue,
@@ -354,10 +348,10 @@ func TestEvaluateInFlightLimits_AndBurnDown(t *testing.T) {
 
 	makeWorkload := func(name string, gpus string, maxExecSecs int32, pastSecs int32, admittedAgo time.Duration) *kueue.Workload {
 		wl := &kueue.Workload{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "team-a"},
+			Name: name, Namespace: "team-a",
 			Spec: kueue.WorkloadSpec{
 				QueueName:                   "h100-training",
-				MaximumExecutionTimeSeconds: ptr.To(maxExecSecs),
+				MaximumExecutionTimeSeconds: new(maxExecSecs),
 				PodSets: []kueue.PodSet{{
 					Name:  "main",
 					Count: 1,
@@ -377,7 +371,7 @@ func TestEvaluateInFlightLimits_AndBurnDown(t *testing.T) {
 			},
 		}
 		if pastSecs > 0 {
-			wl.Status.AccumulatedPastExecutionTimeSeconds = ptr.To(pastSecs)
+			wl.Status.AccumulatedPastExecutionTimeSeconds = new(pastSecs)
 		}
 		if admittedAgo >= 0 {
 			wl.Status.Conditions = []metav1.Condition{{

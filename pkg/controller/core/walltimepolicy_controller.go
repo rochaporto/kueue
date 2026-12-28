@@ -25,7 +25,6 @@ import (
 	"github.com/go-logr/logr"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -95,7 +94,7 @@ func (r *WalltimePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	conflicts := conflictsByPolicy[wp.Name]
 
 	orig := wp.DeepCopy()
-	wp.Status.MatchedTargets = ptr.To(matched)
+	wp.Status.MatchedTargets = new(matched)
 	wp.Status.ConflictingTargets = conflicts
 
 	now := metav1.NewTime(r.clock.Now())
@@ -213,7 +212,7 @@ func (r *WalltimePolicyReconciler) enqueueAllPolicies(ctx context.Context, _ cli
 	}
 	reqs := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
-		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
+		reqs = append(reqs, reconcile.Request{Name: list.Items[i].Name})
 	}
 	return reqs
 }

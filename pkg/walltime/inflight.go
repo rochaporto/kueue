@@ -45,14 +45,8 @@ func RemainingExecutionTime(wl *kueue.Workload, now time.Time) (time.Duration, b
 		return 0, false
 	}
 	budget := time.Duration(*wl.Spec.MaximumExecutionTimeSeconds-ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0)) * time.Second
-	elapsed := now.Sub(admittedCond.LastTransitionTime.Time)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	remaining := budget - elapsed
-	if remaining < 0 {
-		remaining = 0
-	}
+	elapsed := max(now.Sub(admittedCond.LastTransitionTime.Time), 0)
+	remaining := max(budget-elapsed, 0)
 	return remaining, true
 }
 
@@ -66,11 +60,8 @@ func ComputeExpiresAt(wl *kueue.Workload) *metav1.Time {
 	if admittedCond == nil || admittedCond.Status != metav1.ConditionTrue {
 		return nil
 	}
-	budget := time.Duration(*wl.Spec.MaximumExecutionTimeSeconds-ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0)) * time.Second
-	if budget < 0 {
-		budget = 0
-	}
-	t := metav1.NewTime(admittedCond.LastTransitionTime.Time.Add(budget))
+	budget := max(time.Duration(*wl.Spec.MaximumExecutionTimeSeconds-ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0))*time.Second, 0)
+	t := metav1.NewTime(admittedCond.LastTransitionTime.Add(budget))
 	return &t
 }
 

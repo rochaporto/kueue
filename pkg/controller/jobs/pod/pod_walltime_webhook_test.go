@@ -22,8 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -42,17 +40,17 @@ func TestPodWebhookWalltimePolicy(t *testing.T) {
 	lq := utiltestingapi.MakeLocalQueue("interactive", "default").ClusterQueue("cq-t4").Obj()
 	cq := utiltestingapi.MakeClusterQueue("cq-t4").Obj()
 	policy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "interactive-policy"},
+		Name: "interactive-policy",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: ptr.To("default"),
+				Namespace: new("default"),
 				Name:      "interactive",
 			},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds: ptr.To[int32](2 * 3600),
-				MaxSeconds:     ptr.To[int32](8 * 3600),
+				DefaultSeconds: new(int32(2 * 3600)),
+				MaxSeconds:     new(int32(8 * 3600)),
 			},
 		},
 	}
@@ -75,7 +73,7 @@ func TestPodWebhookWalltimePolicy(t *testing.T) {
 			lbls[ctrlconstants.WalltimeLabel] = walltimeLabel
 		}
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "notebook-pod", Namespace: "default", Labels: lbls},
+			Name: "notebook-pod", Namespace: "default", Labels: lbls,
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{
 					Name: "notebook",

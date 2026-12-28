@@ -136,9 +136,7 @@ func ValidateObjectWalltime(ctx context.Context, k8sClient client.Reader, obj cl
 
 	reqSecs, sourceLabel, parseErr := walltime.ParseObjectWalltimeLabels(obj)
 	if parseErr != nil {
-		// Syntax / dual-label errors are already reported by validateCreateForMaxExecTime
-		// for GenericJob webhooks; report them here for non-GenericJob integrations if needed.
-		return nil, nil, nil
+		return nil, nil, nil //nolint:nilerr // syntax/dual-label errors are already reported by label validators
 	}
 
 	labelPath := maxExecTimeLabelPath

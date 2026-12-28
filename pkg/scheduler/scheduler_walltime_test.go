@@ -26,7 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -67,11 +66,11 @@ func TestInFlightWalltimeLimitSameCycleAccounting(t *testing.T) {
 	// Cohort inFlightLimit = 100 GPU-hours. Each workload wants 8 GPUs * 10h = 80 GPU-hours.
 	// Only ONE can be admitted in the same scheduling cycle (80 + 80 = 160 > 100).
 	policy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cohort-a-inflight"},
+		Name: "cohort-a-inflight",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindCohort, Name: "cohort-a"},
-			Duration:        &kueue.DurationLimits{DefaultSeconds: ptr.To[int32](4 * 3600)},
+			Duration:        &kueue.DurationLimits{DefaultSeconds: new(int32(4 * 3600))},
 			InFlightLimit: []kueue.ResourceTimeLimit{
 				{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 			},
@@ -116,8 +115,12 @@ func TestInFlightWalltimeLimitSameCycleAccounting(t *testing.T) {
 			t.Fatalf("AddLocalQueue %s: %v", lq.Name, err)
 		}
 	}
-	qManager.AddOrUpdateWorkload(ctx, log, wl1)
-	qManager.AddOrUpdateWorkload(ctx, log, wl2)
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wl1); err != nil {
+		t.Fatalf("AddOrUpdateWorkload wl1: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wl2); err != nil {
+		t.Fatalf("AddOrUpdateWorkload wl2: %v", err)
+	}
 
 	wtStore := walltime.NewStore()
 	wtStore.Upsert(policy)
@@ -187,11 +190,11 @@ func TestInFlightWalltimeLimitNoEquivalenceHashStarvation(t *testing.T) {
 
 	// inFlightLimit = 100 GPU-hours.
 	policy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "lq-1-inflight"},
+		Name: "lq-1-inflight",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
-			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: ptr.To("default"), Name: "lq-1"},
-			Duration:        &kueue.DurationLimits{DefaultSeconds: ptr.To[int32](4 * 3600)},
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
+			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: new("default"), Name: "lq-1"},
+			Duration:        &kueue.DurationLimits{DefaultSeconds: new(int32(4 * 3600))},
 			InFlightLimit: []kueue.ResourceTimeLimit{
 				{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 			},
@@ -201,8 +204,8 @@ func TestInFlightWalltimeLimitNoEquivalenceHashStarvation(t *testing.T) {
 	// Already admitted workload consuming 8 GPUs * 10h = 80 GPU-hours.
 	running := utiltestingapi.MakeWorkload("wl-running", "default").
 		Queue("lq-1").
-		Creation(now.Add(-10 * time.Minute)).
-		MaximumExecutionTimeSeconds(10 * 3600).
+		Creation(now.Add(-10*time.Minute)).
+		MaximumExecutionTimeSeconds(10*3600).
 		PodSets(*utiltestingapi.MakePodSet("main", 1).Request("nvidia.com/gpu", "8").Obj()).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-1").PodSets(
 			utiltestingapi.MakePodSetAssignment("main").
@@ -248,8 +251,12 @@ func TestInFlightWalltimeLimitNoEquivalenceHashStarvation(t *testing.T) {
 	if !cqCache.AddOrUpdateWorkload(ctx, log, running) {
 		t.Fatal("failed to add running workload to cache")
 	}
-	qManager.AddOrUpdateWorkload(ctx, log, wlLong)
-	qManager.AddOrUpdateWorkload(ctx, log, wlShort)
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlLong); err != nil {
+		t.Fatalf("AddOrUpdateWorkload wlLong: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlShort); err != nil {
+		t.Fatalf("AddOrUpdateWorkload wlShort: %v", err)
+	}
 
 	wtStore := walltime.NewStore()
 	wtStore.Upsert(policy)

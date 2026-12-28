@@ -18,7 +18,7 @@ Enable `WalltimePolicy=true` for hierarchical duration policies, human-readable 
 
 A `WalltimePolicy` is a cluster-scoped policy resource that extends Kueue's per-workload execution limit (`Workload.spec.maximumExecutionTimeSeconds`) with:
 
-1. **Hierarchical duration policies** across `Cohort`, `ClusterQueue`, `LocalQueue`, and `WorkloadPriorityClass` — including default walltimes (`DefaultTime`), maximum walltimes (`MaxTime`/`MaxWall`), QoS partition overrides (`OverPartQOS`), `terminationGracePeriodSeconds` ceilings (`gracePeriod`), per-job resource-time ceilings (`maxPerJob` / `MaxTRESMinsPerJob`), and safe `Audit` rollout mode.
+1. **Hierarchical duration policies** across `Cohort`, `ClusterQueue`, `LocalQueue`, and `WorkloadPriorityClass` — including default walltimes (`DefaultTime`), maximum walltimes (`MaxTime`/`MaxWall`), QoS partition overrides (`OverPartQOS`), `terminationGracePeriodSeconds` ceilings (`gracePeriodSeconds`), per-job resource-time ceilings (`maxPerJob` / `MaxTRESMinsPerJob`), and safe `Audit` rollout mode.
 2. **Unified batch & interactive UX** — human-readable `kueue.x-k8s.io/walltime` labels (e.g., `12h`, `3d`, `1h30m`) across all Kueue-managed workloads (`Job`, `JobSet`, `PyTorchJob`, `RayJob`, plain `Pod`, Kubeflow `Notebook`), static `Workload.status.expiresAt` visibility, and pre-expiry `WalltimeExpiringSoon` Events and Prometheus metrics.
 3. **Stateless in-flight resource-time quotas** (`inFlightLimit` / Slurm `GrpTRESRunMins`) — bounds the total committed `requested_TRES × remaining_walltime` across admitted workloads in a scope directly inside Kueue's core admission loop, without external database dependencies.
 
@@ -27,7 +27,7 @@ A `WalltimePolicy` is a cluster-scoped policy resource that extends Kueue's per-
 Each `WalltimePolicy` must set **exactly one** of:
 
 - `spec.targetRef`: targets a single `Cohort`, `ClusterQueue`, `LocalQueue` (requires `namespace`), or `WorkloadPriorityClass`.
-- `spec.targetSelector`: targets all objects of a given `kind` matching `matchLabels` (for example, all `LocalQueue`s labeled `tier: standard`). Limits such as `inFlightLimit` apply independently to each matched object.
+- `spec.targetSelector`: targets all objects of a given `kind` matching `labelSelector` (for example, all `LocalQueue`s labeled `tier: standard`). Limits such as `inFlightLimit` apply independently to each matched object.
 
 If two or more `WalltimePolicy` objects match the same target object, the `WalltimePolicy` controller sets the `PolicyConflict=True` and `Active=False` status conditions and lists the overlapping target keys in `status.conflictingTargets`. Rather than silently merging conflicting policies, Kueue **fails closed** on conflicting targets (or emits an `[Audit]` warning if all conflicting policies are in `Audit` mode).
 
@@ -36,21 +36,21 @@ If two or more `WalltimePolicy` objects match the same target object, the `Wallt
 Static defaulting and validation run synchronously in Kueue's jobframework webhooks (with the `Workload` webhook acting as a safety net for out-of-tree integrations):
 
 1. **Label translation & dual-label check**: `kueue.x-k8s.io/walltime` supports `d`, `h`, `m`, and `s` suffixes (e.g., `12h`, `3d`, `1h30m`). Setting both `kueue.x-k8s.io/walltime` and `kueue.x-k8s.io/max-exec-time-seconds` on the same object is rejected immediately to prevent ambiguity.
-2. **Default injection (`duration.default`)**: If a workload omits walltime and `enforcementMode: Enforce`, Kueue injects the most specific `duration.default` in order:
+2. **Default injection (`duration.defaultSeconds`)**: If a workload omits walltime and `enforcementMode: Enforce`, Kueue injects the most specific `duration.defaultSeconds` in order:
    `WorkloadPriorityClass` → `LocalQueue` → `ClusterQueue` → `Cohort` (child → root), and returns a Kubernetes `AdmissionResponse` warning naming the governing policy.
-3. **Effective max duration (`duration.max`)**:
+3. **Effective max duration (`duration.maxSeconds`)**:
    - Standard resolution takes the tightest (`min`) limit across all matched tiers:
-     `min(ClusterQueue.max, Cohort.max..., LocalQueue.max, WorkloadPriorityClass.max)`.
-   - If the matched `WorkloadPriorityClass` policy sets `duration.overridePartitionMax: true` (Slurm `OverPartQOS`), `ClusterQueue.max` is excluded from the `min(...)` calculation (tighter `LocalQueue` or `WorkloadPriorityClass` limits still apply).
-4. **Grace period ceiling (`duration.gracePeriod`)**: Validates that no PodTemplate sets `terminationGracePeriodSeconds` above `duration.gracePeriod`. Kueue never mutates user PodSpecs.
-5. **Per-job resource-time (`maxPerJob`)**: For each resource `r` in `maxPerJob`, Kueue checks `sum(requested(r)) * maximumExecutionTimeSeconds <= maxPerJob[r]` across all `PodSets`. CRD validation requires `duration.default` whenever `maxPerJob` or `inFlightLimit` is configured so unbounded workloads cannot bypass resource-time math.
+     `min(ClusterQueue.maxSeconds, Cohort.maxSeconds..., LocalQueue.maxSeconds, WorkloadPriorityClass.maxSeconds)`.
+   - If the matched `WorkloadPriorityClass` policy sets `duration.overridePartitionMax: Allow` (Slurm `OverPartQOS`), `ClusterQueue.maxSeconds` is excluded from the `min(...)` calculation (tighter `LocalQueue` or `WorkloadPriorityClass` limits still apply).
+4. **Grace period ceiling (`duration.gracePeriodSeconds`)**: Validates that no PodTemplate sets `terminationGracePeriodSeconds` above `duration.gracePeriodSeconds`. Kueue never mutates user PodSpecs.
+5. **Per-job resource-time (`maxPerJob`)**: For each entry `{name, limitSeconds}` in `maxPerJob`, Kueue checks `sum(requested(name)) * maximumExecutionTimeSeconds <= limitSeconds` across all `PodSets`. Webhook validation requires `duration.defaultSeconds` whenever `maxPerJob` or `inFlightLimit` is configured so unbounded workloads cannot bypass resource-time math.
 6. **Post-admission immutability**: Once a workload is admitted (or reserves quota), increasing or removing `maximumExecutionTimeSeconds` (or changing the job's walltime label while unsuspended) is rejected.
 
 ## Audit vs. Enforce Mode
 
 `spec.enforcementMode` supports two values:
 
-- `Enforce` (default): Actively injects `duration.default`, rejects static ceiling violations, and holds workloads that exceed `inFlightLimit`.
+- `Enforce` (default): Actively injects `duration.defaultSeconds`, rejects static ceiling violations, and holds workloads that exceed `inFlightLimit`.
 - `Audit`: Strictly non-destructive. Never mutates `maximumExecutionTimeSeconds`, never rejects admissions, and never blocks scheduling. Instead, it emits `[Audit]` `AdmissionResponse` warnings and increments `kueue_walltime_policy_decisions_total{mode="Audit",...}` so cluster administrators can validate policy impact before switching to `Enforce`.
 
 ## In-Flight Resource-Time Quotas (`inFlightLimit`)
@@ -70,7 +70,7 @@ Where `remainingExecTime(w)` is computed deterministically from `Workload.spec.m
 ## Pre-Expiry Observability
 
 - **Static `Workload.status.expiresAt`**: Written once upon each `Admitted` transition (zero periodic etcd churn) and cleared when the workload is deactivated or no longer admitted.
-- **Pre-expiry Kubernetes Events**: When remaining execution time reaches `duration.warningLeadTime`, Kueue emits a `Warning` Event with reason `WalltimeExpiringSoon` on both the `Workload` and its controller owner (e.g., `Job`, `JobSet`, `Pod`, `Notebook`).
+- **Pre-expiry Kubernetes Events**: When remaining execution time reaches `duration.warningLeadTimeSeconds`, Kueue emits a `Warning` Event with reason `WalltimeExpiringSoon` on both the `Workload` and its controller owner (e.g., `Job`, `JobSet`, `Pod`, `Notebook`).
 - **Prometheus metrics**:
   - `kueue_workload_walltime_remaining_seconds{namespace, localqueue, clusterqueue, workload}`
   - `kueue_walltime_inflight_committed_resource_seconds{scope, resource}`
@@ -84,4 +84,4 @@ Where `remainingExecTime(w)` is computed deterministically from `Workload.spec.m
 | **Global / Account** | Global `slurm.conf`, Account hierarchy | Root / Parent `Cohort` + `WalltimePolicy` |
 | **Partition / Tier** | `MaxTime`, `DefaultTime`, `OverTimeLimit` | `ClusterQueue` + `WalltimePolicy` |
 | **Association** | `MaxWall`, `MaxTRESMinsPerJob`, `GrpTRESRunMins` | `LocalQueue` + `WalltimePolicy` |
-| **QoS** | `Priority`, `MaxWall`, `OverPartQOS` | `WorkloadPriorityClass` + `WalltimePolicy` (`overridePartitionMax: true`) |
+| **QoS** | `Priority`, `MaxWall`, `OverPartQOS` | `WorkloadPriorityClass` + `WalltimePolicy` (`overridePartitionMax: Allow`) |

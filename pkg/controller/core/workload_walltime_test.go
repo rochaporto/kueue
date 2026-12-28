@@ -24,7 +24,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -156,7 +155,7 @@ func TestWorkloadWalltimeCleanupOnFinishDeleteAndEviction(t *testing.T) {
 	t.Run("reconcileInactive clears expiresAt", func(t *testing.T) {
 		metrics.WorkloadWalltimeRemainingSeconds.Reset()
 		wl := newTestWorkload("wl-inactive")
-		wl.Spec.Active = ptr.To(false)
+		wl.Spec.Active = new(false)
 		cl := utiltesting.NewClientBuilder().
 			WithObjects(wl).
 			WithStatusSubresource(&kueue.Workload{}).

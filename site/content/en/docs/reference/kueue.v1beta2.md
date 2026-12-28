@@ -19,6 +19,7 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 - [ProvisioningRequestConfig](#kueue-x-k8s-io-v1beta2-ProvisioningRequestConfig)
 - [ResourceFlavor](#kueue-x-k8s-io-v1beta2-ResourceFlavor)
 - [Topology](#kueue-x-k8s-io-v1beta2-Topology)
+- [WalltimePolicy](#kueue-x-k8s-io-v1beta2-WalltimePolicy)
 - [Workload](#kueue-x-k8s-io-v1beta2-Workload)
 - [WorkloadPriorityClass](#kueue-x-k8s-io-v1beta2-WorkloadPriorityClass)
   
@@ -305,6 +306,41 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 </td>
 <td>
    <p>spec is the specification of the Topology.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `WalltimePolicy`     {#kueue-x-k8s-io-v1beta2-WalltimePolicy}
+    
+
+**Appears in:**
+
+
+
+<p>WalltimePolicy is the Schema for the walltimepolicies API.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+<tr><td><code>apiVersion</code><br/>string</td><td><code>kueue.x-k8s.io/v1beta2</code></td></tr>
+<tr><td><code>kind</code><br/>string</td><td><code>WalltimePolicy</code></td></tr>
+    
+  
+<tr><td><code>spec</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-WalltimePolicySpec"><code>WalltimePolicySpec</code></a>
+</td>
+<td>
+   <p>spec is the specification of the WalltimePolicy.</p>
+</td>
+</tr>
+<tr><td><code>status</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-WalltimePolicyStatus"><code>WalltimePolicyStatus</code></a>
+</td>
+<td>
+   <p>status is the status of the WalltimePolicy.</p>
 </td>
 </tr>
 </tbody>
@@ -1429,6 +1465,65 @@ Flavor preferences are expressed through the order of flavors in the ClusterQueu
 
 
 
+## `DurationLimits`     {#kueue-x-k8s-io-v1beta2-DurationLimits}
+    
+
+**Appears in:**
+
+- [WalltimePolicySpec](#kueue-x-k8s-io-v1beta2-WalltimePolicySpec)
+
+
+<p>DurationLimits bounds per-workload execution duration (in seconds) and configures pre-expiry notifications.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>defaultSeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>defaultSeconds is the execution time in seconds injected when a workload omits walltime (Slurm DefaultTime).
+Emits a Kubernetes AdmissionResponse warning when applied (skipped in Audit mode).</p>
+</td>
+</tr>
+<tr><td><code>maxSeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>maxSeconds is the maximum allowed execution time in seconds (Slurm MaxTime / MaxWall).</p>
+</td>
+</tr>
+<tr><td><code>gracePeriodSeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>gracePeriodSeconds defines a validating ceiling in seconds on PodSpec.terminationGracePeriodSeconds
+(never mutates user PodSpecs; Slurm OverTimeLimit).</p>
+</td>
+</tr>
+<tr><td><code>warningLeadTimeSeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>warningLeadTimeSeconds triggers pre-expiry Kubernetes Warning Events (WalltimeExpiringSoon)
+this many seconds before expiry.</p>
+</td>
+</tr>
+<tr><td><code>overridePartitionMax</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-PartitionMaxOverridePolicy"><code>PartitionMaxOverridePolicy</code></a>
+</td>
+<td>
+   <p>overridePartitionMax controls whether a WorkloadPriorityClass-scoped policy may override
+the ClusterQueue's duration.maxSeconds (Slurm OverPartQOS).
+Setting &quot;Allow&quot; is only valid when the policy targets WorkloadPriorityClass.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
 ## `EffectiveQuotaStatus`     {#kueue-x-k8s-io-v1beta2-EffectiveQuotaStatus}
     
 
@@ -1523,6 +1618,20 @@ When omitted, the effective quota does not expire.</p>
 </tr>
 </tbody>
 </table>
+
+## `EnforcementMode`     {#kueue-x-k8s-io-v1beta2-EnforcementMode}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [WalltimePolicySpec](#kueue-x-k8s-io-v1beta2-WalltimePolicySpec)
+
+
+<p>EnforcementMode defines how a WalltimePolicy is evaluated.</p>
+
+
+
 
 ## `EvictionUnderlyingCause`     {#kueue-x-k8s-io-v1beta2-EvictionUnderlyingCause}
     
@@ -2206,6 +2315,21 @@ The field is removed in the next API version.</p>
 
 
 
+## `PartitionMaxOverridePolicy`     {#kueue-x-k8s-io-v1beta2-PartitionMaxOverridePolicy}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [DurationLimits](#kueue-x-k8s-io-v1beta2-DurationLimits)
+
+
+<p>PartitionMaxOverridePolicy controls whether a WorkloadPriorityClass-scoped
+policy may override the ClusterQueue's maximum execution time (Slurm OverPartQOS).</p>
+
+
+
+
 ## `PodSet`     {#kueue-x-k8s-io-v1beta2-PodSet}
     
 
@@ -2834,6 +2958,96 @@ result in failure during workload admission.</p>
 </td>
 <td>
    <p>size indicates the number of pods in each group at this slice layer.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `PolicyTargetKind`     {#kueue-x-k8s-io-v1beta2-PolicyTargetKind}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [PolicyTargetReference](#kueue-x-k8s-io-v1beta2-PolicyTargetReference)
+
+- [PolicyTargetSelector](#kueue-x-k8s-io-v1beta2-PolicyTargetSelector)
+
+
+<p>PolicyTargetKind identifies the kind of Kueue object targeted by a WalltimePolicy.</p>
+
+
+
+
+## `PolicyTargetReference`     {#kueue-x-k8s-io-v1beta2-PolicyTargetReference}
+    
+
+**Appears in:**
+
+- [WalltimePolicySpec](#kueue-x-k8s-io-v1beta2-WalltimePolicySpec)
+
+
+<p>PolicyTargetReference identifies a single target object for a WalltimePolicy.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>kind</code> <B>[Required]</B><br/>
+<a href="#kueue-x-k8s-io-v1beta2-PolicyTargetKind"><code>PolicyTargetKind</code></a>
+</td>
+<td>
+   <p>kind is the kind of the target object: Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.</p>
+</td>
+</tr>
+<tr><td><code>name</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>name is the name of the target object.</p>
+</td>
+</tr>
+<tr><td><code>namespace</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>namespace is the namespace of the target object. Required when kind is LocalQueue;
+must be omitted for cluster-scoped kinds.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `PolicyTargetSelector`     {#kueue-x-k8s-io-v1beta2-PolicyTargetSelector}
+    
+
+**Appears in:**
+
+- [WalltimePolicySpec](#kueue-x-k8s-io-v1beta2-WalltimePolicySpec)
+
+
+<p>PolicyTargetSelector selects multiple target objects of a given kind by labels.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>kind</code> <B>[Required]</B><br/>
+<a href="#kueue-x-k8s-io-v1beta2-PolicyTargetKind"><code>PolicyTargetKind</code></a>
+</td>
+<td>
+   <p>kind is the kind of the target objects: Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.</p>
+</td>
+</tr>
+<tr><td><code>labelSelector</code> <B>[Required]</B><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.LabelSelector</code></a>
+</td>
+<td>
+   <p>labelSelector selects target objects matching the label selector.</p>
 </td>
 </tr>
 </tbody>
@@ -3497,6 +3711,39 @@ This field is in beta stage and is enabled by default.</p>
 </tbody>
 </table>
 
+## `ResourceTimeLimit`     {#kueue-x-k8s-io-v1beta2-ResourceTimeLimit}
+    
+
+**Appears in:**
+
+- [WalltimePolicySpec](#kueue-x-k8s-io-v1beta2-WalltimePolicySpec)
+
+
+<p>ResourceTimeLimit pairs a resource name with a resource-time budget in resource-seconds.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>name</code> <B>[Required]</B><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#resourcename-v1-core"><code>k8s.io/api/core/v1.ResourceName</code></a>
+</td>
+<td>
+   <p>name is the name of the resource (e.g., &quot;nvidia.com/gpu&quot;).</p>
+</td>
+</tr>
+<tr><td><code>limitSeconds</code> <B>[Required]</B><br/>
+<code>int64</code>
+</td>
+<td>
+   <p>limitSeconds is the resource-time ceiling in resource-seconds (e.g., 1382400 for 384 GPU-hours).</p>
+</td>
+</tr>
+</tbody>
+</table>
+
 ## `ResourceUsage`     {#kueue-x-k8s-io-v1beta2-ResourceUsage}
     
 
@@ -3895,6 +4142,117 @@ are set, this field takes precedence.</p>
 </tbody>
 </table>
 
+## `WalltimePolicySpec`     {#kueue-x-k8s-io-v1beta2-WalltimePolicySpec}
+    
+
+**Appears in:**
+
+- [WalltimePolicy](#kueue-x-k8s-io-v1beta2-WalltimePolicy)
+
+
+<p>WalltimePolicySpec defines the desired state of WalltimePolicy.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>enforcementMode</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-EnforcementMode"><code>EnforcementMode</code></a>
+</td>
+<td>
+   <p>enforcementMode controls whether violations are logged/metered only (&quot;Audit&quot; — strictly
+non-destructive: no defaulting mutation, no rejection, no inFlightLimit block)
+or actively enforced (&quot;Enforce&quot;). Defaults to &quot;Enforce&quot;.</p>
+</td>
+</tr>
+<tr><td><code>targetRef</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-PolicyTargetReference"><code>PolicyTargetReference</code></a>
+</td>
+<td>
+   <p>targetRef identifies a single Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.
+Exactly one of targetRef or targetSelector must be set.</p>
+</td>
+</tr>
+<tr><td><code>targetSelector</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-PolicyTargetSelector"><code>PolicyTargetSelector</code></a>
+</td>
+<td>
+   <p>targetSelector selects multiple objects of a given kind via labelSelector (e.g., all
+LocalQueues with tier=standard). Limits such as inFlightLimit apply independently per
+matched object. Any overlapping match sets a PolicyConflict condition and fails closed.</p>
+</td>
+</tr>
+<tr><td><code>duration</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-DurationLimits"><code>DurationLimits</code></a>
+</td>
+<td>
+   <p>duration bounds per-workload execution time (maximumExecutionTimeSeconds)
+and configures pre-expiry warning lead times.</p>
+</td>
+</tr>
+<tr><td><code>maxPerJob</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-ResourceTimeLimit"><code>[]ResourceTimeLimit</code></a>
+</td>
+<td>
+   <p>maxPerJob caps the product of requested resource quantity and requested walltime
+for a single workload (Slurm MaxTRESMinsPerJob).</p>
+</td>
+</tr>
+<tr><td><code>inFlightLimit</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-ResourceTimeLimit"><code>[]ResourceTimeLimit</code></a>
+</td>
+<td>
+   <p>inFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
+currently Admitted workloads in each matched target scope (Slurm GrpTRESRunMins).
+Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `WalltimePolicyStatus`     {#kueue-x-k8s-io-v1beta2-WalltimePolicyStatus}
+    
+
+**Appears in:**
+
+- [WalltimePolicy](#kueue-x-k8s-io-v1beta2-WalltimePolicy)
+
+
+<p>WalltimePolicyStatus defines the observed state of WalltimePolicy.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>conditions</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta"><code>[]k8s.io/apimachinery/pkg/apis/meta/v1.Condition</code></a>
+</td>
+<td>
+   <p>conditions hold the latest available observations of the WalltimePolicy's state.</p>
+</td>
+</tr>
+<tr><td><code>matchedTargets</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>matchedTargets is the number of target objects currently matched by this policy.</p>
+</td>
+</tr>
+<tr><td><code>conflictingTargets</code><br/>
+<code>[]string</code>
+</td>
+<td>
+   <p>conflictingTargets lists canonical target keys (e.g., &quot;LocalQueue/team-a/h100&quot;)
+where another WalltimePolicy also matches the same target object.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
 ## `WorkloadSchedulingStatsEviction`     {#kueue-x-k8s-io-v1beta2-WorkloadSchedulingStatsEviction}
     
 
@@ -4123,6 +4481,15 @@ admission.resourceUsage contains the detailed information.</p>
 <td>
    <p>accumulatedPastExecutionTimeSeconds holds the total time, in seconds, the workload spent
 in Admitted state, in the previous <code>Admit</code> - <code>Evict</code> cycles.</p>
+</td>
+</tr>
+<tr><td><code>expiresAt</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>expiresAt holds the static RFC3339 timestamp when the currently Admitted workload will
+reach its maximumExecutionTimeSeconds limit. Written once upon each Admitted transition
+when the WalltimePolicy feature gate is enabled; cleared when the workload is no longer Admitted.</p>
 </td>
 </tr>
 <tr><td><code>schedulingStats</code><br/>

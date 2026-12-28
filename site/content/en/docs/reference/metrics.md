@@ -151,3 +151,15 @@ For more details [see](/docs/tasks/manage/setup_wait_for_pods_ready).
 | `kueue_ready_wait_time_seconds` | Histogram | The time between a workload was created or requeued until ready, per 'cluster_queue' | `cluster_queue`: the name of the ClusterQueue<br> `priority_class`: the priority class name<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `kueue_workload_recovery_wait_time_seconds` | Histogram | The time between a workload entered recovery until ready, per 'cluster_queue' | `cluster_queue`: the name of the ClusterQueue<br> `priority_class`: the priority class name<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 <!-- END GENERATED TABLE: optional_wait_for_pods_ready -->
+
+## Walltime Policies (alpha)
+
+The following metrics are available only if the `WalltimePolicy` feature gate is enabled. Check the [Change the feature gates configuration](/docs/installation/#change-the-feature-gates-configuration) section of the [Installation](/docs/installation/) for details.
+
+<!-- BEGIN GENERATED TABLE: walltime -->
+| Metric name | Type | Description | Labels |
+| --- | --- | --- | --- |
+| `kueue_walltime_inflight_committed_resource_seconds` | Gauge | Live in-flight committed resource-seconds across admitted workloads for a WalltimePolicy scope and resource. | `scope`: the canonical WalltimePolicy target scope key (for example `LocalQueue/team-a/h100`)<br> `resource`: the resource name |
+| `kueue_walltime_policy_decisions_total` | Counter | Total number of WalltimePolicy admission and scheduling decisions. | `policy`: the name of the governing WalltimePolicy<br> `mode`: the enforcement mode (`Audit` or `Enforce`)<br> `action`: the decision action (`default`, `reject`, `warn`, `conflict`, or `hold`)<br> `reason`: the decision reason |
+| `kueue_workload_walltime_remaining_seconds` | Gauge | Remaining execution time in seconds for an admitted workload before walltime eviction. | `namespace`: the namespace of the Workload<br> `localqueue`: the name of the LocalQueue<br> `clusterqueue`: the name of the ClusterQueue<br> `workload`: the name of the Workload |
+<!-- END GENERATED TABLE: walltime -->

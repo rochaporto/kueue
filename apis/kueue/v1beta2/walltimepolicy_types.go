@@ -71,7 +71,7 @@ const (
 type PolicyTargetReference struct {
 	// kind is the kind of the target object: Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.
 	// +required
-	Kind PolicyTargetKind `json:"kind"`
+	Kind PolicyTargetKind `json:"kind,omitempty"`
 
 	// name is the name of the target object.
 	// +required
@@ -91,11 +91,11 @@ type PolicyTargetReference struct {
 type PolicyTargetSelector struct {
 	// kind is the kind of the target objects: Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.
 	// +required
-	Kind PolicyTargetKind `json:"kind"`
+	Kind PolicyTargetKind `json:"kind,omitempty"`
 
 	// labelSelector selects target objects matching the label selector.
 	// +required
-	LabelSelector metav1.LabelSelector `json:"labelSelector"`
+	LabelSelector metav1.LabelSelector `json:"labelSelector,omitempty"`
 }
 
 // ResourceTimeLimit pairs a resource name with a resource-time budget in resource-seconds.
@@ -107,7 +107,7 @@ type ResourceTimeLimit struct {
 	// limitSeconds is the resource-time ceiling in resource-seconds (e.g., 1382400 for 384 GPU-hours).
 	// +required
 	// +kubebuilder:validation:Minimum=1
-	LimitSeconds int64 `json:"limitSeconds"`
+	LimitSeconds int64 `json:"limitSeconds,omitempty"`
 }
 
 // DurationLimits bounds per-workload execution duration (in seconds) and configures pre-expiry notifications.

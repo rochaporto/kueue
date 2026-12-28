@@ -22,8 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -44,17 +42,17 @@ func TestJobSetWebhookWalltimePolicy(t *testing.T) {
 	lq := utiltestingapi.MakeLocalQueue("h100-training", "team-ml-research").ClusterQueue("cq-h100").Obj()
 	cq := utiltestingapi.MakeClusterQueue("cq-h100").Obj()
 	policy := &kueue.WalltimePolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-ml-research-h100"},
+		Name: "team-ml-research-h100",
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			EnforcementMode: new(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: ptr.To("team-ml-research"),
+				Namespace: new("team-ml-research"),
 				Name:      "h100-training",
 			},
 			Duration: &kueue.DurationLimits{
-				DefaultSeconds: ptr.To[int32](4 * 3600),
-				MaxSeconds:     ptr.To[int32](48 * 3600),
+				DefaultSeconds: new(int32(4 * 3600)),
+				MaxSeconds:     new(int32(48 * 3600)),
 			},
 			MaxPerJob: []kueue.ResourceTimeLimit{
 				{Name: "nvidia.com/gpu", LimitSeconds: 384 * 3600},
@@ -127,7 +125,7 @@ func TestJobSetWebhookWalltimePolicy(t *testing.T) {
 	t.Run("ValidateUpdate rejects suspended JobSet raising walltime past duration.max", func(t *testing.T) {
 		oldJS := makeJobSet("12h")
 		newJS := makeJobSet("72h")
-		newJS.Spec.Suspend = ptr.To(true)
+		newJS.Spec.Suspend = new(true)
 		if _, err := wh.ValidateUpdate(ctx, oldJS, newJS); err == nil {
 			t.Fatal("expected ValidateUpdate error when suspended JobSet raises walltime to 72h, got nil")
 		}
