@@ -19,7 +19,6 @@ package job
 import (
 	"strings"
 	"testing"
-	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -46,18 +45,18 @@ func TestJobWebhookWalltimePolicy(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "lq-h100-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: "default",
+				Namespace: ptr.To("default"),
 				Name:      "h100",
 			},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 4 * time.Hour},
-				Max:     &metav1.Duration{Duration: 24 * time.Hour},
+				DefaultSeconds: ptr.To[int32](4 * 3600),
+				MaxSeconds:     ptr.To[int32](24 * 3600),
 			},
-			MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-				"nvidia.com/gpu": {Duration: 64 * time.Hour},
+			MaxPerJob: []kueue.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 64 * 3600},
 			},
 		},
 	}

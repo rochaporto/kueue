@@ -158,6 +158,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.ConcurrentAdmissionMigrationApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("ConcurrentAdmissionPolicy"):
 		return &kueuev1beta2.ConcurrentAdmissionPolicyApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("DurationLimits"):
+		return &kueuev1beta2.DurationLimitsApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("EffectiveQuotaStatus"):
 		return &kueuev1beta2.EffectiveQuotaStatusApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("EffectiveQuotaStatusOrchestratorRef"):
@@ -214,6 +216,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.PodSetTopologyRequestApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodSetUpdate"):
 		return &kueuev1beta2.PodSetUpdateApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("PolicyTargetReference"):
+		return &kueuev1beta2.PolicyTargetReferenceApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("PolicyTargetSelector"):
+		return &kueuev1beta2.PolicyTargetSelectorApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PreemptionGate"):
 		return &kueuev1beta2.PreemptionGateApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PreemptionGateState"):
@@ -242,6 +248,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.ResourceGroupApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("ResourceQuota"):
 		return &kueuev1beta2.ResourceQuotaApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("ResourceTimeLimit"):
+		return &kueuev1beta2.ResourceTimeLimitApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("ResourceUsage"):
 		return &kueuev1beta2.ResourceUsageApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("SchedulingStats"):
@@ -266,6 +274,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.UnhealthyNodeApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("WaitForPodsReady"):
 		return &kueuev1beta2.WaitForPodsReadyApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("WalltimePolicy"):
+		return &kueuev1beta2.WalltimePolicyApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("WalltimePolicySpec"):
+		return &kueuev1beta2.WalltimePolicySpecApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("WalltimePolicyStatus"):
+		return &kueuev1beta2.WalltimePolicyStatusApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("Workload"):
 		return &kueuev1beta2.WorkloadApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("WorkloadPriorityClass"):

@@ -42,6 +42,8 @@ type Interface interface {
 	ResourceFlavors() TypedResourceFlavorInformer
 	// Topologies returns a TopologyInformer.
 	Topologies() TypedTopologyInformer
+	// WalltimePolicies returns a WalltimePolicyInformer.
+	WalltimePolicies() TypedWalltimePolicyInformer
 	// Workloads returns a WorkloadInformer.
 	Workloads() TypedWorkloadInformer
 	// WorkloadPriorityClasses returns a WorkloadPriorityClassInformer.
@@ -102,6 +104,11 @@ func (v *version) ResourceFlavors() TypedResourceFlavorInformer {
 // Topologies returns a TypedTopologyInformer.
 func (v *version) Topologies() TypedTopologyInformer {
 	return &topologyInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
+// WalltimePolicies returns a TypedWalltimePolicyInformer.
+func (v *version) WalltimePolicies() TypedWalltimePolicyInformer {
+	return &walltimePolicyInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // Workloads returns a TypedWorkloadInformer.

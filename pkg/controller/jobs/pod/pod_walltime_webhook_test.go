@@ -19,11 +19,11 @@ package pod
 import (
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -44,15 +44,15 @@ func TestPodWebhookWalltimePolicy(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "interactive-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: "default",
+				Namespace: ptr.To("default"),
 				Name:      "interactive",
 			},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 2 * time.Hour},
-				Max:     &metav1.Duration{Duration: 8 * time.Hour},
+				DefaultSeconds: ptr.To[int32](2 * 3600),
+				MaxSeconds:     ptr.To[int32](8 * 3600),
 			},
 		},
 	}

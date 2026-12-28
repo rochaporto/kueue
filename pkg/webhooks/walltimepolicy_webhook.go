@@ -21,6 +21,7 @@ import (
 
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -44,8 +45,11 @@ func setupWebhookForWalltimePolicy(mgr ctrl.Manager, roleTracker *roletracker.Ro
 var _ admission.Defaulter[*kueue.WalltimePolicy] = &WalltimePolicyWebhook{}
 
 func (w *WalltimePolicyWebhook) Default(_ context.Context, wp *kueue.WalltimePolicy) error {
-	if wp.Spec.EnforcementMode == "" {
-		wp.Spec.EnforcementMode = kueue.EnforcementModeEnforce
+	if wp.Spec.EnforcementMode == nil {
+		wp.Spec.EnforcementMode = ptr.To(kueue.EnforcementModeEnforce)
+	}
+	if wp.Spec.Duration != nil && wp.Spec.Duration.OverridePartitionMax == nil {
+		wp.Spec.Duration.OverridePartitionMax = ptr.To(kueue.PartitionMaxOverrideNever)
 	}
 	return nil
 }
@@ -79,12 +83,12 @@ func ValidateWalltimePolicy(wp *kueue.WalltimePolicy) field.ErrorList {
 	specPath := field.NewPath("spec")
 
 	// EnforcementMode
-	if wp.Spec.EnforcementMode != "" &&
-		wp.Spec.EnforcementMode != kueue.EnforcementModeAudit &&
-		wp.Spec.EnforcementMode != kueue.EnforcementModeEnforce {
+	if wp.Spec.EnforcementMode != nil &&
+		*wp.Spec.EnforcementMode != kueue.EnforcementModeAudit &&
+		*wp.Spec.EnforcementMode != kueue.EnforcementModeEnforce {
 		allErrs = append(allErrs, field.NotSupported(
 			specPath.Child("enforcementMode"),
-			wp.Spec.EnforcementMode,
+			*wp.Spec.EnforcementMode,
 			[]string{string(kueue.EnforcementModeAudit), string(kueue.EnforcementModeEnforce)},
 		))
 	}
@@ -107,12 +111,13 @@ func ValidateWalltimePolicy(wp *kueue.WalltimePolicy) field.ErrorList {
 		if ref.Name == "" {
 			allErrs = append(allErrs, field.Required(refPath.Child("name"), "must be non-empty"))
 		}
+		ns := ptr.Deref(ref.Namespace, "")
 		if ref.Kind == kueue.PolicyTargetKindLocalQueue {
-			if ref.Namespace == "" {
+			if ns == "" {
 				allErrs = append(allErrs, field.Required(refPath.Child("namespace"), "must be set when kind is LocalQueue"))
 			}
-		} else if ref.Namespace != "" {
-			allErrs = append(allErrs, field.Invalid(refPath.Child("namespace"), ref.Namespace, "must be empty for cluster-scoped target kinds"))
+		} else if ns != "" {
+			allErrs = append(allErrs, field.Invalid(refPath.Child("namespace"), ns, "must be empty for cluster-scoped target kinds"))
 		}
 	}
 
@@ -123,61 +128,61 @@ func ValidateWalltimePolicy(wp *kueue.WalltimePolicy) field.ErrorList {
 		if !isValidTargetKind(sel.Kind) {
 			allErrs = append(allErrs, field.NotSupported(selPath.Child("kind"), sel.Kind, validPolicyTargetKinds))
 		}
-		if len(sel.MatchLabels) == 0 {
-			allErrs = append(allErrs, field.Required(selPath.Child("matchLabels"), "must contain at least one label"))
+		if len(sel.LabelSelector.MatchLabels) == 0 && len(sel.LabelSelector.MatchExpressions) == 0 {
+			allErrs = append(allErrs, field.Required(selPath.Child("labelSelector"), "must match at least one label"))
 		} else {
-			allErrs = append(allErrs, metav1validation.ValidateLabels(sel.MatchLabels, selPath.Child("matchLabels"))...)
+			allErrs = append(allErrs, metav1validation.ValidateLabelSelector(&sel.LabelSelector, metav1validation.LabelSelectorValidationOptions{}, selPath.Child("labelSelector"))...)
 		}
 	}
 
 	// Duration validation
 	if d := wp.Spec.Duration; d != nil {
 		durPath := specPath.Child("duration")
-		if d.Default != nil && d.Default.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("default"), d.Default.Duration, "must be greater than 0"))
+		if d.DefaultSeconds != nil && *d.DefaultSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("defaultSeconds"), *d.DefaultSeconds, "must be greater than 0"))
 		}
-		if d.Max != nil && d.Max.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("max"), d.Max.Duration, "must be greater than 0"))
+		if d.MaxSeconds != nil && *d.MaxSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("maxSeconds"), *d.MaxSeconds, "must be greater than 0"))
 		}
-		if d.Default != nil && d.Max != nil && d.Default.Duration > d.Max.Duration {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("default"), d.Default.Duration, "must not exceed duration.max"))
+		if d.DefaultSeconds != nil && d.MaxSeconds != nil && *d.DefaultSeconds > *d.MaxSeconds {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("defaultSeconds"), *d.DefaultSeconds, "must not exceed duration.maxSeconds"))
 		}
-		if d.GracePeriod != nil && d.GracePeriod.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("gracePeriod"), d.GracePeriod.Duration, "must be greater than 0"))
+		if d.GracePeriodSeconds != nil && *d.GracePeriodSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("gracePeriodSeconds"), *d.GracePeriodSeconds, "must be greater than 0"))
 		}
-		if d.WarningLeadTime != nil && d.WarningLeadTime.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("warningLeadTime"), d.WarningLeadTime.Duration, "must be greater than 0"))
+		if d.WarningLeadTimeSeconds != nil && *d.WarningLeadTimeSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("warningLeadTimeSeconds"), *d.WarningLeadTimeSeconds, "must be greater than 0"))
 		}
-		if d.WarningLeadTime != nil && d.Max != nil && d.WarningLeadTime.Duration >= d.Max.Duration {
-			allErrs = append(allErrs, field.Invalid(durPath.Child("warningLeadTime"), d.WarningLeadTime.Duration, "must be less than duration.max"))
+		if d.WarningLeadTimeSeconds != nil && d.MaxSeconds != nil && *d.WarningLeadTimeSeconds >= *d.MaxSeconds {
+			allErrs = append(allErrs, field.Invalid(durPath.Child("warningLeadTimeSeconds"), *d.WarningLeadTimeSeconds, "must be less than duration.maxSeconds"))
 		}
-		if d.OverridePartitionMax && targetKind != kueue.PolicyTargetKindWorkloadPriorityClass {
+		if d.OverridePartitionMax != nil && *d.OverridePartitionMax == kueue.PartitionMaxOverrideAllow && targetKind != kueue.PolicyTargetKindWorkloadPriorityClass {
 			allErrs = append(allErrs, field.Invalid(
 				durPath.Child("overridePartitionMax"),
-				d.OverridePartitionMax,
-				"can only be true when targeting WorkloadPriorityClass",
+				*d.OverridePartitionMax,
+				"can only be Allow when targeting WorkloadPriorityClass",
 			))
 		}
 	}
 
-	// MaxPerJob & InFlightLimit positive duration check + Duration.Default requirement
-	for resName, dur := range wp.Spec.MaxPerJob {
-		if dur.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(specPath.Child("maxPerJob").Key(string(resName)), dur.Duration, "must be greater than 0"))
+	// MaxPerJob & InFlightLimit positive limit check + Duration.DefaultSeconds requirement
+	for i, limit := range wp.Spec.MaxPerJob {
+		if limit.LimitSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(specPath.Child("maxPerJob").Index(i).Child("limitSeconds"), limit.LimitSeconds, "must be greater than 0"))
 		}
 	}
-	for resName, dur := range wp.Spec.InFlightLimit {
-		if dur.Duration <= 0 {
-			allErrs = append(allErrs, field.Invalid(specPath.Child("inFlightLimit").Key(string(resName)), dur.Duration, "must be greater than 0"))
+	for i, limit := range wp.Spec.InFlightLimit {
+		if limit.LimitSeconds <= 0 {
+			allErrs = append(allErrs, field.Invalid(specPath.Child("inFlightLimit").Index(i).Child("limitSeconds"), limit.LimitSeconds, "must be greater than 0"))
 		}
 	}
 
-	// KEP 1 invariant: require Duration.Default whenever MaxPerJob or InFlightLimit is configured,
+	// KEP 1 invariant: require Duration.DefaultSeconds whenever MaxPerJob or InFlightLimit is configured,
 	// guaranteeing no unbounded workloads bypass resource-time math.
 	if (len(wp.Spec.MaxPerJob) > 0 || len(wp.Spec.InFlightLimit) > 0) &&
-		(wp.Spec.Duration == nil || wp.Spec.Duration.Default == nil || wp.Spec.Duration.Default.Duration <= 0) {
+		(wp.Spec.Duration == nil || wp.Spec.Duration.DefaultSeconds == nil || *wp.Spec.Duration.DefaultSeconds <= 0) {
 		allErrs = append(allErrs, field.Required(
-			specPath.Child("duration", "default"),
+			specPath.Child("duration", "defaultSeconds"),
 			"must be set when maxPerJob or inFlightLimit is configured",
 		))
 	}

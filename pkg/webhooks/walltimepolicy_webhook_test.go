@@ -19,9 +19,7 @@ package webhooks
 import (
 	"context"
 	"testing"
-	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -41,23 +39,23 @@ func TestValidateWalltimePolicy(t *testing.T) {
 			name: "valid LocalQueue policy with maxPerJob and inFlightLimit",
 			policy: &kueue.WalltimePolicy{
 				Spec: kueue.WalltimePolicySpec{
-					EnforcementMode: kueue.EnforcementModeEnforce,
+					EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 					TargetRef: &kueue.PolicyTargetReference{
 						Kind:      kueue.PolicyTargetKindLocalQueue,
-						Namespace: "team-a",
+						Namespace: ptr.To("team-a"),
 						Name:      "h100",
 					},
 					Duration: &kueue.DurationLimits{
-						Default:         &metav1.Duration{Duration: 4 * time.Hour},
-						Max:             &metav1.Duration{Duration: 48 * time.Hour},
-						GracePeriod:     &metav1.Duration{Duration: 5 * time.Minute},
-						WarningLeadTime: &metav1.Duration{Duration: 30 * time.Minute},
+						DefaultSeconds:         ptr.To[int32](4 * 3600),
+						MaxSeconds:             ptr.To[int32](48 * 3600),
+						GracePeriodSeconds:     ptr.To[int32](5 * 60),
+						WarningLeadTimeSeconds: ptr.To[int32](30 * 60),
 					},
-					MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-						"nvidia.com/gpu": {Duration: 384 * time.Hour},
+					MaxPerJob: []kueue.ResourceTimeLimit{
+						{Name: "nvidia.com/gpu", LimitSeconds: 384 * 3600},
 					},
-					InFlightLimit: map[corev1.ResourceName]metav1.Duration{
-						"nvidia.com/gpu": {Duration: 2048 * time.Hour},
+					InFlightLimit: []kueue.ResourceTimeLimit{
+						{Name: "nvidia.com/gpu", LimitSeconds: 2048 * 3600},
 					},
 				},
 			},
@@ -69,8 +67,8 @@ func TestValidateWalltimePolicy(t *testing.T) {
 				Spec: kueue.WalltimePolicySpec{
 					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "cq"},
 					TargetSelector: &kueue.PolicyTargetSelector{
-						Kind:        kueue.PolicyTargetKindClusterQueue,
-						MatchLabels: map[string]string{"tier": "a"},
+						Kind:          kueue.PolicyTargetKindClusterQueue,
+						LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "a"}},
 					},
 				},
 			},
@@ -89,43 +87,43 @@ func TestValidateWalltimePolicy(t *testing.T) {
 			name: "rejects ClusterQueue with namespace",
 			policy: &kueue.WalltimePolicy{
 				Spec: kueue.WalltimePolicySpec{
-					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Namespace: "ns", Name: "cq"},
+					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Namespace: ptr.To("ns"), Name: "cq"},
 				},
 			},
 			wantErr: true,
 		},
 		{
-			name: "rejects overridePartitionMax on non-QoS target",
+			name: "rejects overridePartitionMax Allow on non-QoS target",
 			policy: &kueue.WalltimePolicy{
 				Spec: kueue.WalltimePolicySpec{
 					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "cq"},
 					Duration: &kueue.DurationLimits{
-						OverridePartitionMax: true,
+						OverridePartitionMax: ptr.To(kueue.PartitionMaxOverrideAllow),
 					},
 				},
 			},
 			wantErr: true,
 		},
 		{
-			name: "rejects maxPerJob without duration.default",
+			name: "rejects maxPerJob without duration.defaultSeconds",
 			policy: &kueue.WalltimePolicy{
 				Spec: kueue.WalltimePolicySpec{
 					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "cq"},
-					MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-						"nvidia.com/gpu": {Duration: 100 * time.Hour},
+					MaxPerJob: []kueue.ResourceTimeLimit{
+						{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 					},
 				},
 			},
 			wantErr: true,
 		},
 		{
-			name: "rejects default exceeding max",
+			name: "rejects defaultSeconds exceeding maxSeconds",
 			policy: &kueue.WalltimePolicy{
 				Spec: kueue.WalltimePolicySpec{
 					TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "cq"},
 					Duration: &kueue.DurationLimits{
-						Default: &metav1.Duration{Duration: 48 * time.Hour},
-						Max:     &metav1.Duration{Duration: 24 * time.Hour},
+						DefaultSeconds: ptr.To[int32](48 * 3600),
+						MaxSeconds:     ptr.To[int32](24 * 3600),
 					},
 				},
 			},
@@ -197,15 +195,15 @@ func TestWorkloadWebhookValidateUpdateWalltimePolicy(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "lq-h100-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: "default",
+				Namespace: ptr.To("default"),
 				Name:      "h100",
 			},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 4 * time.Hour},
-				Max:     &metav1.Duration{Duration: 24 * time.Hour},
+				DefaultSeconds: ptr.To[int32](4 * 3600),
+				MaxSeconds:     ptr.To[int32](24 * 3600),
 			},
 		},
 	}
@@ -221,6 +219,6 @@ func TestWorkloadWebhookValidateUpdateWalltimePolicy(t *testing.T) {
 	newWL.Spec.MaximumExecutionTimeSeconds = ptr.To[int32](48 * 3600)
 
 	if _, err := wh.ValidateUpdate(context.Background(), oldWL, newWL); err == nil {
-		t.Fatal("expected WorkloadWebhook.ValidateUpdate to reject 48h > 24h duration.max, got nil")
+		t.Fatal("expected WorkloadWebhook.ValidateUpdate to reject 48h > 24h duration.maxSeconds, got nil")
 	}
 }

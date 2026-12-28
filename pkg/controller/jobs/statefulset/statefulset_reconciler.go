@@ -334,6 +334,9 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		wl.Spec.QueueName = queueName
 		shouldUpdate = true
 	}
+	if jobframework.SyncMaximumExecutionTimeSeconds(sts, wl) {
+		shouldUpdate = true
+	}
 
 	// Resync the pod set counts before the hold is released, otherwise a scale-up to a
 	// different size is re-admitted with the count captured at creation. A workload on

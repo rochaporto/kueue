@@ -108,60 +108,60 @@ func TestResolveEffectivePolicy_PrecedenceAndOverPartQOS(t *testing.T) {
 	cohortPolicy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "root-cohort-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindCohort, Name: "root"},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 2 * time.Hour},
-				Max:     &metav1.Duration{Duration: 96 * time.Hour},
+				DefaultSeconds: ptr.To[int32](2 * 3600),
+				MaxSeconds:     ptr.To[int32](96 * 3600),
 			},
 		},
 	}
 	cqPolicy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "cq-h100-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindClusterQueue, Name: "h100-training"},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 4 * time.Hour},
-				Max:     &metav1.Duration{Duration: 48 * time.Hour},
+				DefaultSeconds: ptr.To[int32](4 * 3600),
+				MaxSeconds:     ptr.To[int32](48 * 3600),
 			},
 		},
 	}
 	lqPolicy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "lq-team-a-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: "team-a",
+				Namespace: ptr.To("team-a"),
 				Name:      "h100-training",
 			},
 			Duration: &kueue.DurationLimits{
-				Default:         &metav1.Duration{Duration: 6 * time.Hour},
-				Max:             &metav1.Duration{Duration: 72 * time.Hour},
-				GracePeriod:     &metav1.Duration{Duration: 5 * time.Minute},
-				WarningLeadTime: &metav1.Duration{Duration: 30 * time.Minute},
+				DefaultSeconds:         ptr.To[int32](6 * 3600),
+				MaxSeconds:             ptr.To[int32](72 * 3600),
+				GracePeriodSeconds:     ptr.To[int32](5 * 60),
+				WarningLeadTimeSeconds: ptr.To[int32](30 * 60),
 			},
 		},
 	}
 	qosNormal := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "qos-standard-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindWorkloadPriorityClass, Name: "standard"},
 			Duration: &kueue.DurationLimits{
-				Max: &metav1.Duration{Duration: 72 * time.Hour},
+				MaxSeconds: ptr.To[int32](72 * 3600),
 			},
 		},
 	}
 	qosOverPart := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "qos-high-policy"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindWorkloadPriorityClass, Name: "high"},
 			Duration: &kueue.DurationLimits{
-				Max:                  &metav1.Duration{Duration: 72 * time.Hour},
-				OverridePartitionMax: true,
+				MaxSeconds:           ptr.To[int32](72 * 3600),
+				OverridePartitionMax: ptr.To(kueue.PartitionMaxOverrideAllow),
 			},
 		},
 	}
@@ -196,7 +196,7 @@ func TestResolveEffectivePolicy_PrecedenceAndOverPartQOS(t *testing.T) {
 		eff := ResolveEffectivePolicy(policies, h)
 
 		if eff.Max == nil || eff.Max.Duration != 72*time.Hour {
-			t.Fatalf("Max = %v, want 72h with overridePartitionMax=true", eff.Max)
+			t.Fatalf("Max = %v, want 72h with overridePartitionMax=Allow", eff.Max)
 		}
 	})
 }
@@ -238,24 +238,25 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 			},
 		},
 	}
-	// Total GPUs = 1*2 + 3*2 = 8 GPUs.
 
 	t.Run("Enforce rejects MaxPerJob and GracePeriod violations", func(t *testing.T) {
 		policy := &kueue.WalltimePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "lq-enforce"},
 			Spec: kueue.WalltimePolicySpec{
-				EnforcementMode: kueue.EnforcementModeEnforce,
+				EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 				TargetSelector: &kueue.PolicyTargetSelector{
-					Kind:        kueue.PolicyTargetKindLocalQueue,
-					MatchLabels: map[string]string{"tier": "standard"},
+					Kind: kueue.PolicyTargetKindLocalQueue,
+					LabelSelector: metav1.LabelSelector{
+						MatchLabels: map[string]string{"tier": "standard"},
+					},
 				},
 				Duration: &kueue.DurationLimits{
-					Default:     &metav1.Duration{Duration: 4 * time.Hour},
-					Max:         &metav1.Duration{Duration: 72 * time.Hour},
-					GracePeriod: &metav1.Duration{Duration: 5 * time.Minute}, // 300s; workers have 600s
+					DefaultSeconds:     ptr.To[int32](4 * 3600),
+					MaxSeconds:         ptr.To[int32](72 * 3600),
+					GracePeriodSeconds: ptr.To[int32](5 * 60),
 				},
-				MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-					"nvidia.com/gpu": {Duration: 384 * time.Hour},
+				MaxPerJob: []kueue.ResourceTimeLimit{
+					{Name: "nvidia.com/gpu", LimitSeconds: 384 * 3600},
 				},
 			},
 		}
@@ -268,7 +269,6 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 			},
 		}
 		eff := ResolveEffectivePolicy([]*kueue.WalltimePolicy{policy}, h)
-		// 8 GPUs * 60h = 480 GPU-hours > 384 GPU-hours
 		req := int32(60 * 3600)
 		res := ValidateStaticLimits(eff, &req, multiPodSet, nil)
 		if len(res.Errors) != 2 {
@@ -280,18 +280,18 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 		policy := &kueue.WalltimePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "lq-audit"},
 			Spec: kueue.WalltimePolicySpec{
-				EnforcementMode: kueue.EnforcementModeAudit,
+				EnforcementMode: ptr.To(kueue.EnforcementModeAudit),
 				TargetRef: &kueue.PolicyTargetReference{
 					Kind:      kueue.PolicyTargetKindLocalQueue,
-					Namespace: "team-a",
+					Namespace: ptr.To("team-a"),
 					Name:      "lq-1",
 				},
 				Duration: &kueue.DurationLimits{
-					Default: &metav1.Duration{Duration: 4 * time.Hour},
-					Max:     &metav1.Duration{Duration: 24 * time.Hour},
+					DefaultSeconds: ptr.To[int32](4 * 3600),
+					MaxSeconds:     ptr.To[int32](24 * 3600),
 				},
-				MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-					"nvidia.com/gpu": {Duration: 100 * time.Hour},
+				MaxPerJob: []kueue.ResourceTimeLimit{
+					{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 				},
 			},
 		}
@@ -321,13 +321,16 @@ func TestValidateStaticLimits_AuditVsEnforce_Conflict_MaxPerJob(t *testing.T) {
 		p1 := &kueue.WalltimePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "p1"},
 			Spec: kueue.WalltimePolicySpec{
-				TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: "team-a", Name: "lq-1"},
+				TargetRef: &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: ptr.To("team-a"), Name: "lq-1"},
 			},
 		}
 		p2 := &kueue.WalltimePolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "p2"},
 			Spec: kueue.WalltimePolicySpec{
-				TargetSelector: &kueue.PolicyTargetSelector{Kind: kueue.PolicyTargetKindLocalQueue, MatchLabels: map[string]string{"tier": "standard"}},
+				TargetSelector: &kueue.PolicyTargetSelector{
+					Kind:          kueue.PolicyTargetKindLocalQueue,
+					LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "standard"}},
+				},
 			},
 		}
 		h := TargetHierarchy{
@@ -386,19 +389,13 @@ func TestEvaluateInFlightLimits_AndBurnDown(t *testing.T) {
 		return wl
 	}
 
-	// Admitted workload 1: 8 GPUs, 24h max, 4h accumulated past execution, admitted 2h ago => 18h remaining => 144 GPU-hours committed.
 	admitted1 := makeWorkload("wl-1", "8", 24*3600, 4*3600, 2*time.Hour)
-
-	// Verify static ComputeExpiresAt accounts for AccumulatedPastExecutionTimeSeconds:
-	// admitted at 10:00, remaining budget at admission = 24h - 4h = 20h => expiresAt = 06:00 next day.
 	expiresAt := ComputeExpiresAt(admitted1)
 	wantExpiry := now.Add(-2 * time.Hour).Add(20 * time.Hour)
 	if expiresAt == nil || !expiresAt.Time.Equal(wantExpiry) {
 		t.Fatalf("ComputeExpiresAt = %v, want %v", expiresAt, wantExpiry)
 	}
 
-	// Candidate: 8 GPUs, 12h max => 96 GPU-hours.
-	// Total projected = 144 + 96 = 240 GPU-hours.
 	candidate := makeWorkload("wl-candidate", "8", 12*3600, 0, -1)
 
 	scope := ScopedInFlightLimit{
@@ -422,7 +419,6 @@ func TestEvaluateInFlightLimits_AndBurnDown(t *testing.T) {
 		}
 	}
 
-	// 240h > 200h => blocked with 40 GPU-hours overage; burn rate is 8 GPUs/s => clears in 5h!
 	res := EvaluateInFlightLimits(now, candidate, []ScopedInFlightLimit{scope}, []*kueue.Workload{admitted1}, hierarchyOf)
 	if res.Allowed {
 		t.Fatal("expected candidate to be blocked by inFlightLimit, but was allowed")
@@ -431,14 +427,11 @@ func TestEvaluateInFlightLimits_AndBurnDown(t *testing.T) {
 		t.Fatalf("EarliestClearAfter = %v, want 5h", res.EarliestClearAfter)
 	}
 
-	// Fast-forward 5 hours: admitted1 now has 13h remaining => 8 * 13 = 104 GPU-hours.
-	// Projected = 104 + 96 = 200 GPU-hours <= 200h => allowed!
 	laterRes := EvaluateInFlightLimits(now.Add(5*time.Hour), candidate, []ScopedInFlightLimit{scope}, []*kueue.Workload{admitted1}, hierarchyOf)
 	if !laterRes.Allowed {
 		t.Fatalf("expected candidate to be admitted after burn-down, got blocked: %s", laterRes.Message)
 	}
 
-	// Audit mode never blocks even when over limit.
 	auditScope := scope
 	auditScope.Mode = kueue.EnforcementModeAudit
 	auditRes := EvaluateInFlightLimits(now, candidate, []ScopedInFlightLimit{auditScope}, []*kueue.Workload{admitted1}, hierarchyOf)

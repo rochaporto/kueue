@@ -323,6 +323,7 @@ rules:
   - localqueues/status
   - multikueueclusters/status
   - preemptionlimits/status
+  - walltimepolicies/status
   - workloads/status
   verbs:
   - get
@@ -342,6 +343,7 @@ rules:
   - preemptionconfigs
   - preemptionlimits
   - provisioningrequestconfigs
+  - walltimepolicies
   - workloadpriorityclasses
   verbs:
   - get

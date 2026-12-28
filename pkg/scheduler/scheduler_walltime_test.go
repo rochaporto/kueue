@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	testingclock "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -69,11 +69,11 @@ func TestInFlightWalltimeLimitSameCycleAccounting(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "cohort-a-inflight"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindCohort, Name: "cohort-a"},
-			Duration:        &kueue.DurationLimits{Default: &metav1.Duration{Duration: 4 * time.Hour}},
-			InFlightLimit: map[corev1.ResourceName]metav1.Duration{
-				"nvidia.com/gpu": {Duration: 100 * time.Hour},
+			Duration:        &kueue.DurationLimits{DefaultSeconds: ptr.To[int32](4 * 3600)},
+			InFlightLimit: []kueue.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 			},
 		},
 	}
@@ -189,11 +189,11 @@ func TestInFlightWalltimeLimitNoEquivalenceHashStarvation(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "lq-1-inflight"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
-			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: "default", Name: "lq-1"},
-			Duration:        &kueue.DurationLimits{Default: &metav1.Duration{Duration: 4 * time.Hour}},
-			InFlightLimit: map[corev1.ResourceName]metav1.Duration{
-				"nvidia.com/gpu": {Duration: 100 * time.Hour},
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
+			TargetRef:       &kueue.PolicyTargetReference{Kind: kueue.PolicyTargetKindLocalQueue, Namespace: ptr.To("default"), Name: "lq-1"},
+			Duration:        &kueue.DurationLimits{DefaultSeconds: ptr.To[int32](4 * 3600)},
+			InFlightLimit: []kueue.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 100 * 3600},
 			},
 		},
 	}

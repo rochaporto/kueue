@@ -19,6 +19,7 @@ limitations under the License.
 package v1beta2
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -60,6 +61,10 @@ type WorkloadStatusApplyConfiguration struct {
 	// accumulatedPastExecutionTimeSeconds holds the total time, in seconds, the workload spent
 	// in Admitted state, in the previous `Admit` - `Evict` cycles.
 	AccumulatedPastExecutionTimeSeconds *int32 `json:"accumulatedPastExecutionTimeSeconds,omitempty"`
+	// expiresAt holds the static RFC3339 timestamp when the currently Admitted workload will
+	// reach its maximumExecutionTimeSeconds limit. Written once upon each Admitted transition
+	// when the WalltimePolicy feature gate is enabled; cleared when the workload is no longer Admitted.
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 	// schedulingStats tracks scheduling statistics
 	SchedulingStats *SchedulingStatsApplyConfiguration `json:"schedulingStats,omitempty"`
 	// nominatedClusterNames specifies the list of cluster names that have been nominated for scheduling.
@@ -164,6 +169,14 @@ func (b *WorkloadStatusApplyConfiguration) WithResourceRequests(values ...*PodSe
 // If called multiple times, the AccumulatedPastExecutionTimeSeconds field is set to the value of the last call.
 func (b *WorkloadStatusApplyConfiguration) WithAccumulatedPastExecutionTimeSeconds(value int32) *WorkloadStatusApplyConfiguration {
 	b.AccumulatedPastExecutionTimeSeconds = &value
+	return b
+}
+
+// WithExpiresAt sets the ExpiresAt field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExpiresAt field is set to the value of the last call.
+func (b *WorkloadStatusApplyConfiguration) WithExpiresAt(value metav1.Time) *WorkloadStatusApplyConfiguration {
+	b.ExpiresAt = &value
 	return b
 }
 

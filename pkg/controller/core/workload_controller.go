@@ -570,6 +570,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return r.reconcileQuotaReserved(ctx, req, &wl, lqExists, &lq, cqName)
 	}
 
+	if err := r.clearExpiresAtIfSet(ctx, &wl); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	clearWorkloadWalltimeMetric(&wl, nil)
+
 	return ctrl.Result{}, nil
 }
 
@@ -666,6 +671,11 @@ func (r *WorkloadReconciler) reconcileFinished(ctx context.Context, wl *kueue.Wo
 	finishedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished)
 	if finishedCond == nil || finishedCond.Status != metav1.ConditionTrue {
 		return false, ctrl.Result{}, nil
+	}
+
+	clearWorkloadWalltimeMetric(wl, nil)
+	if err := r.clearExpiresAtIfSet(ctx, wl); err != nil {
+		return true, ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	if r.workloadRetention == nil || r.workloadRetention.afterFinished == nil {
@@ -1174,7 +1184,15 @@ func (r *WorkloadReconciler) reconcileInactive(ctx context.Context, wl *kueue.Wo
 				}
 			}
 		}
+		clearWorkloadWalltimeMetric(wl, nil)
+		if err := r.clearExpiresAtIfSet(ctx, wl); err != nil {
+			return true, ctrl.Result{}, client.IgnoreNotFound(err)
+		}
 		return true, ctrl.Result{}, nil
+	}
+	clearWorkloadWalltimeMetric(wl, nil)
+	if err := r.clearExpiresAtIfSet(ctx, wl); err != nil {
+		return true, ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	return false, ctrl.Result{}, nil
 }
@@ -1236,6 +1254,32 @@ func isDisabledRequeuedByReason(w *kueue.Workload, reason string) bool {
 	return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == reason
 }
 
+func clearWorkloadWalltimeMetric(wl *kueue.Workload, fallbackAdmission *kueue.Admission) {
+	if !features.Enabled(features.WalltimePolicy) || wl == nil {
+		return
+	}
+	adm := wl.Status.Admission
+	if adm == nil {
+		adm = fallbackAdmission
+	}
+	if adm != nil && adm.ClusterQueue != "" {
+		metrics.ClearWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), string(adm.ClusterQueue), wl.Name)
+	}
+}
+
+func (r *WorkloadReconciler) clearExpiresAtIfSet(ctx context.Context, wl *kueue.Workload) error {
+	if !features.Enabled(features.WalltimePolicy) || wl.Status.ExpiresAt == nil {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, r.client, wl, func() (bool, error) {
+		if wl.Status.ExpiresAt == nil {
+			return false, nil
+		}
+		wl.Status.ExpiresAt = nil
+		return true, nil
+	})
+}
+
 // reconcileMaxExecutionTime deactivates the workload if its MaximumExecutionTimeSeconds is exceeded or returns a retry after value.
 func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *kueue.Workload) (time.Duration, error) {
 	admittedCondition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
@@ -1247,8 +1291,9 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 	// quota reservation, so without the IsActive check this would re-target it — and re-emit the
 	// warning — on every reconcile once the deactivation cleared the DeactivationTarget.
 	if !workload.IsActive(wl) || admittedCondition == nil || admittedCondition.Status != metav1.ConditionTrue || wl.Spec.MaximumExecutionTimeSeconds == nil {
-		if features.Enabled(features.WalltimePolicy) && cqName != "" {
-			metrics.ClearWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), cqName, wl.Name)
+		clearWorkloadWalltimeMetric(wl, nil)
+		if err := r.clearExpiresAtIfSet(ctx, wl); err != nil {
+			return 0, client.IgnoreNotFound(err)
 		}
 		return 0, nil
 	}
@@ -1263,7 +1308,7 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 			// Persist static expiresAt once per Admitted transition (zero etcd write churn).
 			if expectedExpiresAt := walltime.ComputeExpiresAt(wl); expectedExpiresAt != nil &&
 				(wl.Status.ExpiresAt == nil || !wl.Status.ExpiresAt.Equal(expectedExpiresAt)) {
-				if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+				if err := clientutil.PatchStatus(ctx, r.client, wl, func() (bool, error) {
 					if wl.Status.ExpiresAt != nil && wl.Status.ExpiresAt.Equal(expectedExpiresAt) {
 						return false, nil
 					}
@@ -1302,9 +1347,10 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 		if err != nil {
 			return 0, err
 		}
-		if features.Enabled(features.WalltimePolicy) && cqName != "" {
-			metrics.ClearWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), cqName, wl.Name)
+		if err := r.clearExpiresAtIfSet(ctx, wl); err != nil {
+			return 0, client.IgnoreNotFound(err)
 		}
+		clearWorkloadWalltimeMetric(wl, nil)
 		r.recorder.Eventf(
 			wl,
 			nil,
@@ -1813,6 +1859,7 @@ func (r *WorkloadReconciler) handleDelete(ctx context.Context, e event.TypedDele
 		// otherwise it stays charged until restart.
 		r.queues.AfsUsageLedger.SubPenalty(qutil.KeyFromWorkload(e.Object), queueafs.WorkloadReference(wlKey))
 	}
+	clearWorkloadWalltimeMetric(deleted, e.Object.Status.Admission)
 	// e.Object names the queue the Workload moved to after the scheduler assumed it.
 	r.notifyWatchers(deleted, e.Object)
 	return true
@@ -1908,6 +1955,7 @@ func (r *WorkloadReconciler) handleFinishedOrInactiveWorkload(
 	if status == workload.StatusFinished && prevStatus != workload.StatusFinished {
 		r.reportFinishedWorkload(log, wl)
 	}
+	clearWorkloadWalltimeMetric(wl, nil)
 
 	// The workload could have been in the queues if we missed an event.
 	r.queues.DeleteWorkload(log, wlKey)
@@ -1959,6 +2007,7 @@ func (r *WorkloadReconciler) handleBackToPendingWorkload(
 	if cq, reason, latency, ok := workload.EvictionPendingLatency(objectOld, objectNew, r.clock.Now()); ok {
 		metrics.ReportWorkloadEvictionLatency(cq, reason, latency, r.customLabels.CQGet(cq), r.roleTracker)
 	}
+	clearWorkloadWalltimeMetric(objectNew, objectOld.Status.Admission)
 	var backoff time.Duration
 	if objectNew.Status.RequeueState != nil && objectNew.Status.RequeueState.RequeueAt != nil {
 		backoff = time.Until(objectNew.Status.RequeueState.RequeueAt.Time)

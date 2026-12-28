@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -94,7 +95,7 @@ func (r *WalltimePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	conflicts := conflictsByPolicy[wp.Name]
 
 	orig := wp.DeepCopy()
-	wp.Status.MatchedTargets = matched
+	wp.Status.MatchedTargets = ptr.To(matched)
 	wp.Status.ConflictingTargets = conflicts
 
 	now := metav1.NewTime(r.clock.Now())
@@ -135,7 +136,7 @@ func (r *WalltimePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		})
 	}
 
-	if wp.Status.MatchedTargets != orig.Status.MatchedTargets ||
+	if !ptr.Equal(wp.Status.MatchedTargets, orig.Status.MatchedTargets) ||
 		!slices.Equal(wp.Status.ConflictingTargets, orig.Status.ConflictingTargets) ||
 		!conditionsEqual(wp.Status.Conditions, orig.Status.Conditions) {
 		if err := r.client.Status().Update(ctx, &wp); err != nil {

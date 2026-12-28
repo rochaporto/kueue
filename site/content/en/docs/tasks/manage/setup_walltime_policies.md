@@ -37,14 +37,16 @@ spec:
     kind: ClusterQueue
     name: h100-training
   duration:
-    default: 4h
-    max: 48h
-    gracePeriod: 5m
-    warningLeadTime: 30m
+    defaultSeconds: 14400        # 4h
+    maxSeconds: 172800           # 48h
+    gracePeriodSeconds: 300      # 5m
+    warningLeadTimeSeconds: 1800 # 30m
   maxPerJob:
-    "nvidia.com/gpu": "384h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 1382400      # 384 GPU-hours
   inFlightLimit:
-    "nvidia.com/gpu": "2048h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 7372800      # 2048 GPU-hours
 ```
 
 Verify that the policy is active and has no overlapping target conflicts:
@@ -72,14 +74,16 @@ spec:
     namespace: team-ml-research
     name: h100-training
   duration:
-    default: 4h
-    max: 48h
-    gracePeriod: 5m
-    warningLeadTime: 30m
+    defaultSeconds: 14400        # 4h
+    maxSeconds: 172800           # 48h
+    gracePeriodSeconds: 300      # 5m
+    warningLeadTimeSeconds: 1800 # 30m
   maxPerJob:
-    "nvidia.com/gpu": "384h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 1382400      # 384 GPU-hours
   inFlightLimit:
-    "nvidia.com/gpu": "2048h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 7372800      # 2048 GPU-hours
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: WalltimePolicy
@@ -91,13 +95,15 @@ spec:
     kind: WorkloadPriorityClass
     name: qos-high-priority
   duration:
-    default: 8h
-    max: 72h
-    overridePartitionMax: true
+    defaultSeconds: 28800        # 8h
+    maxSeconds: 259200           # 72h
+    overridePartitionMax: Allow
   maxPerJob:
-    "nvidia.com/gpu": "768h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 2764800      # 768 GPU-hours
   inFlightLimit:
-    "nvidia.com/gpu": "4096h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 14745600     # 4096 GPU-hours
 ```
 
 ### Selecting Multiple Queues with `targetSelector`
@@ -113,14 +119,16 @@ spec:
   enforcementMode: Enforce
   targetSelector:
     kind: LocalQueue
-    matchLabels:
-      tier: standard
+    labelSelector:
+      matchLabels:
+        tier: standard
   duration:
-    default: 4h
-    max: 24h
-    warningLeadTime: 15m
+    defaultSeconds: 14400        # 4h
+    maxSeconds: 86400            # 24h
+    warningLeadTimeSeconds: 900  # 15m
   inFlightLimit:
-    "nvidia.com/gpu": "1024h"
+    - name: "nvidia.com/gpu"
+      limitSeconds: 3686400      # 1024 GPU-hours
 ```
 
 {{% alert title="Warning" color="warning" %}}

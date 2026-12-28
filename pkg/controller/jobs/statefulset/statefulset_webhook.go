@@ -279,7 +279,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 	}
 
 	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
-		ctx, wh.client, oldStatefulSet.Object(), newStatefulSet.Object(), statefulSetPodSets(newSTSObj), isSuspended,
+		ctx, wh.client, oldStatefulSet.Object(), newStatefulSet.Object(), statefulSetPodSets(newSTSObj), isSuspended, true,
 	)
 	if err != nil {
 		return nil, err

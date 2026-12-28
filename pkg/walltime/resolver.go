@@ -25,7 +25,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
@@ -138,7 +141,7 @@ type ValidationResult struct {
 
 // EffectiveEnforcementMode returns the policy's enforcement mode, defaulting to Enforce.
 func EffectiveEnforcementMode(p *kueue.WalltimePolicy) kueue.EnforcementMode {
-	if p.Spec.EnforcementMode == kueue.EnforcementModeAudit {
+	if p.Spec.EnforcementMode != nil && *p.Spec.EnforcementMode == kueue.EnforcementModeAudit {
 		return kueue.EnforcementModeAudit
 	}
 	return kueue.EnforcementModeEnforce
@@ -152,21 +155,20 @@ func PolicyMatchesTarget(p *kueue.WalltimePolicy, t TargetObject) bool {
 			return false
 		}
 		if ref.Kind == kueue.PolicyTargetKindLocalQueue {
-			return ref.Namespace == t.Namespace
+			return ptr.Deref(ref.Namespace, "") == t.Namespace
 		}
 		return true
 	}
 	if p.Spec.TargetSelector != nil {
 		sel := p.Spec.TargetSelector
-		if sel.Kind != t.Kind || len(sel.MatchLabels) == 0 {
+		if sel.Kind != t.Kind || (len(sel.LabelSelector.MatchLabels) == 0 && len(sel.LabelSelector.MatchExpressions) == 0) {
 			return false
 		}
-		for k, v := range sel.MatchLabels {
-			if t.Labels == nil || t.Labels[k] != v {
-				return false
-			}
+		parsed, err := metav1.LabelSelectorAsSelector(&sel.LabelSelector)
+		if err != nil {
+			return false
 		}
-		return true
+		return parsed.Matches(labels.Set(t.Labels))
 	}
 	return false
 }
@@ -265,7 +267,8 @@ func ResolveEffectivePolicy(policies []*kueue.WalltimePolicy, hierarchy TargetHi
 		}
 		p := matched[0]
 		resolved = append(resolved, tierEntry{target: target, policy: p})
-		if target.Kind == kueue.PolicyTargetKindWorkloadPriorityClass && p.Spec.Duration != nil && p.Spec.Duration.OverridePartitionMax {
+		if target.Kind == kueue.PolicyTargetKindWorkloadPriorityClass && p.Spec.Duration != nil &&
+			ptr.Deref(p.Spec.Duration.OverridePartitionMax, kueue.PartitionMaxOverrideNever) == kueue.PartitionMaxOverrideAllow {
 			if EffectiveEnforcementMode(p) == kueue.EnforcementModeEnforce {
 				overridePartitionMax = true
 			} else {
@@ -287,62 +290,66 @@ func ResolveEffectivePolicy(policies []*kueue.WalltimePolicy, hierarchy TargetHi
 		if p.Spec.Duration != nil {
 			d := p.Spec.Duration
 			// DefaultTime: most specific wins (already ordered most -> least specific).
-			if d.Default != nil && d.Default.Duration > 0 {
+			if d.DefaultSeconds != nil && *d.DefaultSeconds > 0 {
+				dur := time.Duration(*d.DefaultSeconds) * time.Second
 				if mode == kueue.EnforcementModeEnforce && eff.Default == nil {
-					eff.Default = &BoundDuration{Duration: d.Default.Duration, Source: src}
+					eff.Default = &BoundDuration{Duration: dur, Source: src}
 				} else if mode == kueue.EnforcementModeAudit && eff.AuditDefault == nil {
-					eff.AuditDefault = &BoundDuration{Duration: d.Default.Duration, Source: src}
+					eff.AuditDefault = &BoundDuration{Duration: dur, Source: src}
 				}
 			}
 
-			// MaxTime / MaxWall: min across tiers, excluding ClusterQueue if QoS sets OverridePartitionMax.
-			if d.Max != nil && d.Max.Duration > 0 {
+			// MaxTime / MaxWall: min across tiers, excluding ClusterQueue if QoS sets OverridePartitionMax=Allow.
+			if d.MaxSeconds != nil && *d.MaxSeconds > 0 {
+				dur := time.Duration(*d.MaxSeconds) * time.Second
 				if mode == kueue.EnforcementModeEnforce {
 					if !(item.target.Kind == kueue.PolicyTargetKindClusterQueue && overridePartitionMax) {
-						if eff.Max == nil || d.Max.Duration < eff.Max.Duration {
-							eff.Max = &BoundDuration{Duration: d.Max.Duration, Source: src}
+						if eff.Max == nil || dur < eff.Max.Duration {
+							eff.Max = &BoundDuration{Duration: dur, Source: src}
 						}
 					}
 				} else {
 					if !(item.target.Kind == kueue.PolicyTargetKindClusterQueue && (overridePartitionMax || auditOverridePartitionMax)) {
-						if eff.AuditMax == nil || d.Max.Duration < eff.AuditMax.Duration {
-							eff.AuditMax = &BoundDuration{Duration: d.Max.Duration, Source: src}
+						if eff.AuditMax == nil || dur < eff.AuditMax.Duration {
+							eff.AuditMax = &BoundDuration{Duration: dur, Source: src}
 						}
 					}
 				}
 			}
 
 			// GracePeriod validating ceiling: tightest (min) wins.
-			if d.GracePeriod != nil && d.GracePeriod.Duration > 0 {
+			if d.GracePeriodSeconds != nil && *d.GracePeriodSeconds > 0 {
+				dur := time.Duration(*d.GracePeriodSeconds) * time.Second
 				if mode == kueue.EnforcementModeEnforce {
-					if eff.GracePeriod == nil || d.GracePeriod.Duration < eff.GracePeriod.Duration {
-						eff.GracePeriod = &BoundDuration{Duration: d.GracePeriod.Duration, Source: src}
+					if eff.GracePeriod == nil || dur < eff.GracePeriod.Duration {
+						eff.GracePeriod = &BoundDuration{Duration: dur, Source: src}
 					}
 				} else {
-					if eff.AuditGracePeriod == nil || d.GracePeriod.Duration < eff.AuditGracePeriod.Duration {
-						eff.AuditGracePeriod = &BoundDuration{Duration: d.GracePeriod.Duration, Source: src}
+					if eff.AuditGracePeriod == nil || dur < eff.AuditGracePeriod.Duration {
+						eff.AuditGracePeriod = &BoundDuration{Duration: dur, Source: src}
 					}
 				}
 			}
 
 			// WarningLeadTime: most specific wins (applies in both Enforce and Audit).
-			if d.WarningLeadTime != nil && d.WarningLeadTime.Duration > 0 && eff.WarningLeadTime == nil {
-				eff.WarningLeadTime = &BoundDuration{Duration: d.WarningLeadTime.Duration, Source: src}
+			if d.WarningLeadTimeSeconds != nil && *d.WarningLeadTimeSeconds > 0 && eff.WarningLeadTime == nil {
+				eff.WarningLeadTime = &BoundDuration{Duration: time.Duration(*d.WarningLeadTimeSeconds) * time.Second, Source: src}
 			}
 		}
 
 		// MaxPerJob: min per resource across tiers.
-		for resName, limit := range p.Spec.MaxPerJob {
-			if limit.Duration <= 0 {
+		for _, limit := range p.Spec.MaxPerJob {
+			if limit.LimitSeconds <= 0 {
 				continue
 			}
+			dur := time.Duration(limit.LimitSeconds) * time.Second
 			if mode == kueue.EnforcementModeEnforce {
-				if existing, ok := eff.MaxPerJob[resName]; !ok || limit.Duration < existing.Duration {
-					eff.MaxPerJob[resName] = BoundDuration{Duration: limit.Duration, Source: src}
+				if existing, ok := eff.MaxPerJob[limit.Name]; !ok || dur < existing.Duration {
+					eff.MaxPerJob[limit.Name] = BoundDuration{Duration: dur, Source: src}
 				}
 			} else {
-				if existing, ok := eff.AuditMaxPerJob[resName]; !ok || limit.Duration < existing.Duration {
-					eff.AuditMaxPerJob[resName] = BoundDuration{Duration: limit.Duration, Source: src}
+				if existing, ok := eff.AuditMaxPerJob[limit.Name]; !ok || dur < existing.Duration {
+					eff.AuditMaxPerJob[limit.Name] = BoundDuration{Duration: dur, Source: src}
 				}
 			}
 		}
@@ -350,9 +357,9 @@ func ResolveEffectivePolicy(policies []*kueue.WalltimePolicy, hierarchy TargetHi
 		// InFlightLimit: each matched target scope is enforced independently.
 		if len(p.Spec.InFlightLimit) > 0 {
 			limits := make(map[corev1.ResourceName]time.Duration, len(p.Spec.InFlightLimit))
-			for resName, limit := range p.Spec.InFlightLimit {
-				if limit.Duration > 0 {
-					limits[resName] = limit.Duration
+			for _, limit := range p.Spec.InFlightLimit {
+				if limit.LimitSeconds > 0 {
+					limits[limit.Name] = time.Duration(limit.LimitSeconds) * time.Second
 				}
 			}
 			if len(limits) > 0 {

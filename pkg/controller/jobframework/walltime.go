@@ -22,7 +22,9 @@ import (
 	"strconv"
 	"time"
 
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -31,6 +33,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/walltime"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 const walltimeDefaultedByAnnotation = "kueue.x-k8s.io/walltime-defaulted-by"
@@ -190,15 +193,34 @@ func ValidateObjectWalltimeLabels(obj client.Object) field.ErrorList {
 
 // ValidateObjectWalltimeOnUpdate validates walltime labels and policies on update for
 // non-GenericJob integrations when suspended or when walltime/queue/priority labels change.
+// When immutableWhenRunning is true (StatefulSet, LeaderWorkerSet, DisaggregatedSet),
+// modifying walltime labels while !isSuspended is rejected as immutable.
 func ValidateObjectWalltimeOnUpdate(
 	ctx context.Context,
 	k8sClient client.Reader,
 	oldObj, newObj client.Object,
 	podSets []kueue.PodSet,
 	isSuspended bool,
+	immutableWhenRunning bool,
 ) (admission.Warnings, field.ErrorList, error) {
-	if !features.Enabled(features.WalltimePolicy) || k8sClient == nil || oldObj == nil || newObj == nil {
+	if !features.Enabled(features.WalltimePolicy) || oldObj == nil || newObj == nil {
 		return nil, nil, nil
+	}
+	if immutableWhenRunning && !isSuspended {
+		var errs field.ErrorList
+		oldMax, oldMaxFound := oldObj.GetLabels()[constants.MaxExecTimeSecondsLabel]
+		newMax, newMaxFound := newObj.GetLabels()[constants.MaxExecTimeSecondsLabel]
+		if oldMaxFound != newMaxFound || oldMax != newMax {
+			errs = append(errs, field.Invalid(maxExecTimeLabelPath, newMax, apivalidation.FieldImmutableErrorMsg))
+		}
+		oldWT, oldWTFound := oldObj.GetLabels()[constants.WalltimeLabel]
+		newWT, newWTFound := newObj.GetLabels()[constants.WalltimeLabel]
+		if oldWTFound != newWTFound || oldWT != newWT {
+			errs = append(errs, field.Invalid(walltimeLabelPath, newWT, apivalidation.FieldImmutableErrorMsg))
+		}
+		if len(errs) > 0 {
+			return nil, errs, nil
+		}
 	}
 	if !isSuspended && !walltimeRelevantLabelsChanged(oldObj, newObj) {
 		return nil, nil, nil
@@ -206,7 +228,25 @@ func ValidateObjectWalltimeOnUpdate(
 	if errs := ValidateObjectWalltimeLabels(newObj); len(errs) > 0 {
 		return nil, errs, nil
 	}
+	if k8sClient == nil {
+		return nil, nil, nil
+	}
 	return ValidateObjectWalltime(ctx, k8sClient, newObj, podSets)
+}
+
+// SyncMaximumExecutionTimeSeconds synchronizes Workload.Spec.MaximumExecutionTimeSeconds
+// from obj's walltime labels while the Workload does not hold a quota reservation.
+// Returns true if wl was modified.
+func SyncMaximumExecutionTimeSeconds(obj client.Object, wl *kueue.Workload) bool {
+	if !features.Enabled(features.WalltimePolicy) || obj == nil || wl == nil || workload.HasQuotaReservation(wl) {
+		return false
+	}
+	desired := MaximumExecutionTimeSecondsForObject(obj)
+	if ptr.Equal(wl.Spec.MaximumExecutionTimeSeconds, desired) {
+		return false
+	}
+	wl.Spec.MaximumExecutionTimeSeconds = desired
+	return true
 }
 
 func walltimeRelevantLabelsChanged(oldObj, newObj client.Object) bool {

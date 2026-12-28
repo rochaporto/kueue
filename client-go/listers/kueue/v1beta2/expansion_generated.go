@@ -58,6 +58,10 @@ type ResourceFlavorListerExpansion interface{}
 // TopologyLister.
 type TopologyListerExpansion interface{}
 
+// WalltimePolicyListerExpansion allows custom methods to be added to
+// WalltimePolicyLister.
+type WalltimePolicyListerExpansion interface{}
+
 // WorkloadListerExpansion allows custom methods to be added to
 // WorkloadLister.
 type WorkloadListerExpansion interface{}

@@ -36,6 +36,8 @@ type ResourceFlavorExpansion interface{}
 
 type TopologyExpansion interface{}
 
+type WalltimePolicyExpansion interface{}
+
 type WorkloadExpansion interface{}
 
 type WorkloadPriorityClassExpansion interface{}

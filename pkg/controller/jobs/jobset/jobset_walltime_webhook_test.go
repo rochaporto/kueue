@@ -19,7 +19,6 @@ package jobset
 import (
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -47,18 +46,18 @@ func TestJobSetWebhookWalltimePolicy(t *testing.T) {
 	policy := &kueue.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ml-research-h100"},
 		Spec: kueue.WalltimePolicySpec{
-			EnforcementMode: kueue.EnforcementModeEnforce,
+			EnforcementMode: ptr.To(kueue.EnforcementModeEnforce),
 			TargetRef: &kueue.PolicyTargetReference{
 				Kind:      kueue.PolicyTargetKindLocalQueue,
-				Namespace: "team-ml-research",
+				Namespace: ptr.To("team-ml-research"),
 				Name:      "h100-training",
 			},
 			Duration: &kueue.DurationLimits{
-				Default: &metav1.Duration{Duration: 4 * time.Hour},
-				Max:     &metav1.Duration{Duration: 48 * time.Hour},
+				DefaultSeconds: ptr.To[int32](4 * 3600),
+				MaxSeconds:     ptr.To[int32](48 * 3600),
 			},
-			MaxPerJob: map[corev1.ResourceName]metav1.Duration{
-				"nvidia.com/gpu": {Duration: 384 * time.Hour},
+			MaxPerJob: []kueue.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 384 * 3600},
 			},
 		},
 	}

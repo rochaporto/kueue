@@ -34,6 +34,19 @@ const (
 	EnforcementModeEnforce EnforcementMode = "Enforce"
 )
 
+// PartitionMaxOverridePolicy controls whether a WorkloadPriorityClass-scoped
+// policy may override the ClusterQueue's maximum execution time (Slurm OverPartQOS).
+// +kubebuilder:validation:Enum=Never;Allow
+type PartitionMaxOverridePolicy string
+
+const (
+	// PartitionMaxOverrideNever keeps the ClusterQueue max duration in the effective min calculation.
+	PartitionMaxOverrideNever PartitionMaxOverridePolicy = "Never"
+
+	// PartitionMaxOverrideAllow excludes the ClusterQueue max duration when this QoS policy matches.
+	PartitionMaxOverrideAllow PartitionMaxOverridePolicy = "Allow"
+)
+
 // PolicyTargetKind identifies the kind of Kueue object targeted by a WalltimePolicy.
 // +kubebuilder:validation:Enum=Cohort;ClusterQueue;LocalQueue;WorkloadPriorityClass
 type PolicyTargetKind string
@@ -67,10 +80,11 @@ type PolicyTargetReference struct {
 	Name string `json:"name"`
 
 	// namespace is the namespace of the target object. Required when kind is LocalQueue;
-	// must be empty for cluster-scoped kinds.
+	// must be omitted for cluster-scoped kinds.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
-	Namespace string `json:"namespace,omitempty"`
+	Namespace *string `json:"namespace,omitempty"`
 }
 
 // PolicyTargetSelector selects multiple target objects of a given kind by labels.
@@ -79,38 +93,54 @@ type PolicyTargetSelector struct {
 	// +required
 	Kind PolicyTargetKind `json:"kind"`
 
-	// matchLabels selects target objects matching all specified key-value pairs.
+	// labelSelector selects target objects matching the label selector.
 	// +required
-	// +kubebuilder:validation:MinProperties=1
-	MatchLabels map[string]string `json:"matchLabels"`
+	LabelSelector metav1.LabelSelector `json:"labelSelector"`
 }
 
-// DurationLimits bounds per-workload execution duration and configures pre-expiry notifications.
+// ResourceTimeLimit pairs a resource name with a resource-time budget in resource-seconds.
+type ResourceTimeLimit struct {
+	// name is the name of the resource (e.g., "nvidia.com/gpu").
+	// +required
+	Name corev1.ResourceName `json:"name"`
+
+	// limitSeconds is the resource-time ceiling in resource-seconds (e.g., 1382400 for 384 GPU-hours).
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	LimitSeconds int64 `json:"limitSeconds"`
+}
+
+// DurationLimits bounds per-workload execution duration (in seconds) and configures pre-expiry notifications.
 type DurationLimits struct {
-	// default is the execution time injected when a workload omits walltime (Slurm DefaultTime).
+	// defaultSeconds is the execution time in seconds injected when a workload omits walltime (Slurm DefaultTime).
 	// Emits a Kubernetes AdmissionResponse warning when applied (skipped in Audit mode).
 	// +optional
-	Default *metav1.Duration `json:"default,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	DefaultSeconds *int32 `json:"defaultSeconds,omitempty"`
 
-	// max is the maximum allowed execution time (Slurm MaxTime / MaxWall).
+	// maxSeconds is the maximum allowed execution time in seconds (Slurm MaxTime / MaxWall).
 	// +optional
-	Max *metav1.Duration `json:"max,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	MaxSeconds *int32 `json:"maxSeconds,omitempty"`
 
-	// gracePeriod defines a validating ceiling on PodSpec.terminationGracePeriodSeconds
+	// gracePeriodSeconds defines a validating ceiling in seconds on PodSpec.terminationGracePeriodSeconds
 	// (never mutates user PodSpecs; Slurm OverTimeLimit).
 	// +optional
-	GracePeriod *metav1.Duration `json:"gracePeriod,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	GracePeriodSeconds *int32 `json:"gracePeriodSeconds,omitempty"`
 
-	// warningLeadTime triggers pre-expiry Kubernetes Warning Events (WalltimeExpiringSoon)
-	// this long before expiry.
+	// warningLeadTimeSeconds triggers pre-expiry Kubernetes Warning Events (WalltimeExpiringSoon)
+	// this many seconds before expiry.
 	// +optional
-	WarningLeadTime *metav1.Duration `json:"warningLeadTime,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	WarningLeadTimeSeconds *int32 `json:"warningLeadTimeSeconds,omitempty"`
 
-	// overridePartitionMax allows a WorkloadPriorityClass-scoped policy to override
-	// the ClusterQueue's Duration.Max (Slurm OverPartQOS).
-	// Only valid when the policy targets WorkloadPriorityClass.
+	// overridePartitionMax controls whether a WorkloadPriorityClass-scoped policy may override
+	// the ClusterQueue's duration.maxSeconds (Slurm OverPartQOS).
+	// Setting "Allow" is only valid when the policy targets WorkloadPriorityClass.
 	// +optional
-	OverridePartitionMax bool `json:"overridePartitionMax,omitempty"`
+	// +kubebuilder:default=Never
+	OverridePartitionMax *PartitionMaxOverridePolicy `json:"overridePartitionMax,omitempty"`
 }
 
 // WalltimePolicySpec defines the desired state of WalltimePolicy.
@@ -121,14 +151,14 @@ type WalltimePolicySpec struct {
 	// or actively enforced ("Enforce"). Defaults to "Enforce".
 	// +kubebuilder:default=Enforce
 	// +optional
-	EnforcementMode EnforcementMode `json:"enforcementMode,omitempty"`
+	EnforcementMode *EnforcementMode `json:"enforcementMode,omitempty"`
 
 	// targetRef identifies a single Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.
 	// Exactly one of targetRef or targetSelector must be set.
 	// +optional
 	TargetRef *PolicyTargetReference `json:"targetRef,omitempty"`
 
-	// targetSelector selects multiple objects of a given kind via matchLabels (e.g., all
+	// targetSelector selects multiple objects of a given kind via labelSelector (e.g., all
 	// LocalQueues with tier=standard). Limits such as inFlightLimit apply independently per
 	// matched object. Any overlapping match sets a PolicyConflict condition and fails closed.
 	// +optional
@@ -140,15 +170,21 @@ type WalltimePolicySpec struct {
 	Duration *DurationLimits `json:"duration,omitempty"`
 
 	// maxPerJob caps the product of requested resource quantity and requested walltime
-	// for a single workload (Slurm MaxTRESMinsPerJob), e.g., "384h" for 384 GPU-hours.
+	// for a single workload (Slurm MaxTRESMinsPerJob).
 	// +optional
-	MaxPerJob map[corev1.ResourceName]metav1.Duration `json:"maxPerJob,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	MaxPerJob []ResourceTimeLimit `json:"maxPerJob,omitempty"`
 
 	// inFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
 	// currently Admitted workloads in each matched target scope (Slurm GrpTRESRunMins).
 	// Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.
 	// +optional
-	InFlightLimit map[corev1.ResourceName]metav1.Duration `json:"inFlightLimit,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	InFlightLimit []ResourceTimeLimit `json:"inFlightLimit,omitempty"`
 }
 
 // WalltimePolicyStatus defines the observed state of WalltimePolicy.
@@ -157,18 +193,20 @@ type WalltimePolicyStatus struct {
 	// +optional
 	// +listType=map
 	// +listMapKey=type
-	// +patchStrategy=merge
-	// +patchMergeKey=type
-	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+	// +kubebuilder:validation:MaxItems=16
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// matchedTargets is the number of target objects currently matched by this policy.
 	// +optional
-	MatchedTargets int32 `json:"matchedTargets,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	MatchedTargets *int32 `json:"matchedTargets,omitempty"`
 
 	// conflictingTargets lists canonical target keys (e.g., "LocalQueue/team-a/h100")
 	// where another WalltimePolicy also matches the same target object.
 	// +optional
 	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=317
 	ConflictingTargets []string `json:"conflictingTargets,omitempty"`
 }
 

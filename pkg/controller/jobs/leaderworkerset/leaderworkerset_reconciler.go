@@ -508,6 +508,9 @@ func syncWorkload(
 		res.queueNameUpdated = true
 		res.updated = true
 	}
+	if jobframework.SyncMaximumExecutionTimeSeconds(lws, wl) {
+		res.updated = true
+	}
 
 	if syncTolerations(lws, wl) {
 		res.tolerationsUpdated = true

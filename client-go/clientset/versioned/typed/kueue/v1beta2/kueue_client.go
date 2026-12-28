@@ -37,6 +37,7 @@ type KueueV1beta2Interface interface {
 	ProvisioningRequestConfigsGetter
 	ResourceFlavorsGetter
 	TopologiesGetter
+	WalltimePoliciesGetter
 	WorkloadsGetter
 	WorkloadPriorityClassesGetter
 }
@@ -80,6 +81,10 @@ func (c *KueueV1beta2Client) ResourceFlavors() ResourceFlavorInterface {
 
 func (c *KueueV1beta2Client) Topologies() TopologyInterface {
 	return newTopologies(c)
+}
+
+func (c *KueueV1beta2Client) WalltimePolicies() WalltimePolicyInterface {
+	return newWalltimePolicies(c)
 }
 
 func (c *KueueV1beta2Client) Workloads(namespace string) WorkloadInterface {

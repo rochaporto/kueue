@@ -64,6 +64,10 @@ func (c *FakeKueueV1beta2) Topologies() v1beta2.TopologyInterface {
 	return newFakeTopologies(c)
 }
 
+func (c *FakeKueueV1beta2) WalltimePolicies() v1beta2.WalltimePolicyInterface {
+	return newFakeWalltimePolicies(c)
+}
+
 func (c *FakeKueueV1beta2) Workloads(namespace string) v1beta2.WorkloadInterface {
 	return newFakeWorkloads(c, namespace)
 }

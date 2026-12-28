@@ -322,7 +322,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderwor
 	}
 
 	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
-		ctx, wh.client, oldLeaderWorkerSet.Object(), newLeaderWorkerSet.Object(), lwsPodSets(newObj), isSuspended,
+		ctx, wh.client, oldLeaderWorkerSet.Object(), newLeaderWorkerSet.Object(), lwsPodSets(newObj), isSuspended, true,
 	)
 	if err != nil {
 		return nil, err

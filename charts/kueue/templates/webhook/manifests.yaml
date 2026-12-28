@@ -718,6 +718,27 @@ webhooks:
       service:
         name: '{{ include "kueue.fullname" . }}-webhook-service'
         namespace: '{{ .Release.Namespace }}'
+        path: /mutate-kueue-x-k8s-io-v1beta2-walltimepolicy
+    failurePolicy: Fail
+    name: mwalltimepolicy.kb.io
+    rules:
+      - apiGroups:
+          - kueue.x-k8s.io
+        apiVersions:
+          - v1beta2
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - walltimepolicies
+    sideEffects: None
+    reinvocationPolicy: '{{ .Values.mutatingWebhook.reinvocationPolicy }}'
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: '{{ include "kueue.fullname" . }}-webhook-service'
+        namespace: '{{ .Release.Namespace }}'
         path: /mutate-kueue-x-k8s-io-v1beta2-workload
     failurePolicy: Fail
     name: mworkload.kb.io
@@ -1477,6 +1498,26 @@ webhooks:
           - UPDATE
         resources:
           - trainjobs
+    sideEffects: None
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: '{{ include "kueue.fullname" . }}-webhook-service'
+        namespace: '{{ .Release.Namespace }}'
+        path: /validate-kueue-x-k8s-io-v1beta2-walltimepolicy
+    failurePolicy: Fail
+    name: vwalltimepolicy.kb.io
+    rules:
+      - apiGroups:
+          - kueue.x-k8s.io
+        apiVersions:
+          - v1beta2
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - walltimepolicies
     sideEffects: None
   - admissionReviewVersions:
       - v1

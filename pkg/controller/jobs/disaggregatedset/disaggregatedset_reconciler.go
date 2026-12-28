@@ -321,6 +321,9 @@ func (r *Reconciler) updateWorkload(ctx context.Context, ds *disaggregatedsetv1.
 		queueChanged = true
 		shouldUpdate = true
 	}
+	if jobframework.SyncMaximumExecutionTimeSeconds(ds, wl) {
+		shouldUpdate = true
+	}
 
 	var admissionGatedByUpdated bool
 	if features.Enabled(features.AdmissionGatedBy) {

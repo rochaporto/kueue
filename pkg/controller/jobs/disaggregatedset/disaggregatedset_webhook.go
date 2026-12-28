@@ -252,7 +252,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldDS, newDS *disaggregat
 		}
 	}
 	allErrs = append(allErrs, validateImmutableRoles(oldDS, newDS, in)...)
-	warnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(ctx, wh.client, oldDS, newDS, disaggregatedSetPodSets(newDS), isSuspended)
+	warnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(ctx, wh.client, oldDS, newDS, disaggregatedSetPodSets(newDS), isSuspended, true)
 	if err != nil {
 		return nil, err
 	}

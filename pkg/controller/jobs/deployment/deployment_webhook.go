@@ -214,7 +214,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *appsv1.De
 
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldDeployment.Object(), newDeployment.Object(), wh.maxTimeoutOnWorkload)...)
 	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
-		ctx, wh.client, oldDeployment.Object(), newDeployment.Object(), deploymentPodSets(newObj), oldDeployment.Status.ReadyReplicas == 0,
+		ctx, wh.client, oldDeployment.Object(), newDeployment.Object(), deploymentPodSets(newObj), oldDeployment.Status.ReadyReplicas == 0, false,
 	)
 	if err != nil {
 		return nil, err

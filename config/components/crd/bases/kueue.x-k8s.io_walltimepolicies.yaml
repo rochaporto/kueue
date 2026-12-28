@@ -59,31 +59,43 @@ spec:
                   duration bounds per-workload execution time (maximumExecutionTimeSeconds)
                   and configures pre-expiry warning lead times.
                 properties:
-                  default:
+                  defaultSeconds:
                     description: |-
-                      default is the execution time injected when a workload omits walltime (Slurm DefaultTime).
+                      defaultSeconds is the execution time in seconds injected when a workload omits walltime (Slurm DefaultTime).
                       Emits a Kubernetes AdmissionResponse warning when applied (skipped in Audit mode).
-                    type: string
-                  gracePeriod:
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  gracePeriodSeconds:
                     description: |-
-                      gracePeriod defines a validating ceiling on PodSpec.terminationGracePeriodSeconds
+                      gracePeriodSeconds defines a validating ceiling in seconds on PodSpec.terminationGracePeriodSeconds
                       (never mutates user PodSpecs; Slurm OverTimeLimit).
-                    type: string
-                  max:
-                    description: max is the maximum allowed execution time (Slurm
-                      MaxTime / MaxWall).
-                    type: string
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxSeconds:
+                    description: maxSeconds is the maximum allowed execution time
+                      in seconds (Slurm MaxTime / MaxWall).
+                    format: int32
+                    minimum: 1
+                    type: integer
                   overridePartitionMax:
+                    default: Never
                     description: |-
-                      overridePartitionMax allows a WorkloadPriorityClass-scoped policy to override
-                      the ClusterQueue's Duration.Max (Slurm OverPartQOS).
-                      Only valid when the policy targets WorkloadPriorityClass.
-                    type: boolean
-                  warningLeadTime:
-                    description: |-
-                      warningLeadTime triggers pre-expiry Kubernetes Warning Events (WalltimeExpiringSoon)
-                      this long before expiry.
+                      overridePartitionMax controls whether a WorkloadPriorityClass-scoped policy may override
+                      the ClusterQueue's duration.maxSeconds (Slurm OverPartQOS).
+                      Setting "Allow" is only valid when the policy targets WorkloadPriorityClass.
+                    enum:
+                    - Never
+                    - Allow
                     type: string
+                  warningLeadTimeSeconds:
+                    description: |-
+                      warningLeadTimeSeconds triggers pre-expiry Kubernetes Warning Events (WalltimeExpiringSoon)
+                      this many seconds before expiry.
+                    format: int32
+                    minimum: 1
+                    type: integer
                 type: object
               enforcementMode:
                 default: Enforce
@@ -96,20 +108,58 @@ spec:
                 - Enforce
                 type: string
               inFlightLimit:
-                additionalProperties:
-                  type: string
                 description: |-
                   inFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
                   currently Admitted workloads in each matched target scope (Slurm GrpTRESRunMins).
                   Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.
-                type: object
+                items:
+                  description: ResourceTimeLimit pairs a resource name with a resource-time
+                    budget in resource-seconds.
+                  properties:
+                    limitSeconds:
+                      description: limitSeconds is the resource-time ceiling in resource-seconds
+                        (e.g., 1382400 for 384 GPU-hours).
+                      format: int64
+                      minimum: 1
+                      type: integer
+                    name:
+                      description: name is the name of the resource (e.g., "nvidia.com/gpu").
+                      type: string
+                  required:
+                  - limitSeconds
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               maxPerJob:
-                additionalProperties:
-                  type: string
                 description: |-
                   maxPerJob caps the product of requested resource quantity and requested walltime
-                  for a single workload (Slurm MaxTRESMinsPerJob), e.g., "384h" for 384 GPU-hours.
-                type: object
+                  for a single workload (Slurm MaxTRESMinsPerJob).
+                items:
+                  description: ResourceTimeLimit pairs a resource name with a resource-time
+                    budget in resource-seconds.
+                  properties:
+                    limitSeconds:
+                      description: limitSeconds is the resource-time ceiling in resource-seconds
+                        (e.g., 1382400 for 384 GPU-hours).
+                      format: int64
+                      minimum: 1
+                      type: integer
+                    name:
+                      description: name is the name of the resource (e.g., "nvidia.com/gpu").
+                      type: string
+                  required:
+                  - limitSeconds
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               targetRef:
                 description: |-
                   targetRef identifies a single Cohort, ClusterQueue, LocalQueue, or WorkloadPriorityClass.
@@ -132,8 +182,9 @@ spec:
                   namespace:
                     description: |-
                       namespace is the namespace of the target object. Required when kind is LocalQueue;
-                      must be empty for cluster-scoped kinds.
+                      must be omitted for cluster-scoped kinds.
                     maxLength: 63
+                    minLength: 1
                     type: string
                 required:
                 - kind
@@ -141,7 +192,7 @@ spec:
                 type: object
               targetSelector:
                 description: |-
-                  targetSelector selects multiple objects of a given kind via matchLabels (e.g., all
+                  targetSelector selects multiple objects of a given kind via labelSelector (e.g., all
                   LocalQueues with tier=standard). Limits such as inFlightLimit apply independently per
                   matched object. Any overlapping match sets a PolicyConflict condition and fails closed.
                 properties:
@@ -154,16 +205,56 @@ spec:
                     - LocalQueue
                     - WorkloadPriorityClass
                     type: string
-                  matchLabels:
-                    additionalProperties:
-                      type: string
-                    description: matchLabels selects target objects matching all specified
-                      key-value pairs.
-                    minProperties: 1
+                  labelSelector:
+                    description: labelSelector selects target objects matching the
+                      label selector.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
                     type: object
+                    x-kubernetes-map-type: atomic
                 required:
                 - kind
-                - matchLabels
+                - labelSelector
                 type: object
             type: object
             x-kubernetes-validations:
@@ -229,6 +320,7 @@ spec:
                   - status
                   - type
                   type: object
+                maxItems: 16
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
@@ -238,13 +330,16 @@ spec:
                   conflictingTargets lists canonical target keys (e.g., "LocalQueue/team-a/h100")
                   where another WalltimePolicy also matches the same target object.
                 items:
+                  maxLength: 317
                   type: string
+                maxItems: 256
                 type: array
                 x-kubernetes-list-type: atomic
               matchedTargets:
                 description: matchedTargets is the number of target objects currently
                   matched by this policy.
                 format: int32
+                minimum: 0
                 type: integer
             type: object
         type: object

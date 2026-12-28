@@ -87,6 +87,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Kueue().V1beta2().ResourceFlavors().Informer()}, nil
 	case v1beta2.SchemeGroupVersion.WithResource("topologies"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Kueue().V1beta2().Topologies().Informer()}, nil
+	case v1beta2.SchemeGroupVersion.WithResource("walltimepolicies"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Kueue().V1beta2().WalltimePolicies().Informer()}, nil
 	case v1beta2.SchemeGroupVersion.WithResource("workloads"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Kueue().V1beta2().Workloads().Informer()}, nil
 	case v1beta2.SchemeGroupVersion.WithResource("workloadpriorityclasses"):
