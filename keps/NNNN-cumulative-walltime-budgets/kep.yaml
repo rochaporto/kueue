@@ -1,0 +1,28 @@
+title: Hard Cumulative Resource-Time Budgets
+kep-number: NNNN
+authors:
+  - "@rochaporto"
+status: provisional
+creation-date: 2026-12-28
+reviewers:
+  - TBD
+approvers:
+  - TBD
+
+see-also:
+  - "/keps/3125-maximum-execution-time"
+
+stage: alpha
+latest-milestone: TBD
+milestone:
+  alpha: TBD
+  beta: TBD
+  stable: TBD
+
+feature-gates:
+  - name: CumulativeWalltimeBudgets
+disable-supported: true
+
+metrics:
+  - kueue_walltime_budget_consumed_resource_seconds
+  - kueue_walltime_budget_ledger_drift_seconds
