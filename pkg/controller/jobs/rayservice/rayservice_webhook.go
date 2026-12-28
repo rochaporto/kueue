@@ -105,6 +105,9 @@ func (w *RayServiceWebhook) Default(ctx context.Context, obj *rayv1.RayService) 
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, job); err != nil {
+		return err
+	}
 
 	if isAnElasticJob(obj) {
 		// Ensure that the PodSchedulingGate is present in the RayService's pod Templates for its Head and all its Workers
@@ -141,7 +144,12 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
 		validationErrs = append(validationErrs, validateUpgradeStrategy(obj)...)
 	}
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, fromObject(obj))
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 // returns whether the RayService is an elastic job or not
@@ -219,7 +227,12 @@ func (w *RayServiceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
-	return nil, allErrors.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldJob, newJob)
+	if err != nil {
+		return nil, err
+	}
+	allErrors = append(allErrors, wtErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

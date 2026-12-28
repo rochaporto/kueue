@@ -130,6 +130,9 @@ func (w *JobWebhook) Default(ctx context.Context, obj *batchv1.Job) error {
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, job); err != nil {
+		return err
+	}
 
 	applyWorkloadSliceSchedulingGate(job)
 
@@ -149,7 +152,12 @@ func (w *JobWebhook) ValidateCreate(ctx context.Context, obj *batchv1.Job) (admi
 	if err != nil {
 		return nil, err
 	}
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, job)
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 func (w *JobWebhook) validateCreate(ctx context.Context, job *Job) (field.ErrorList, error) {
@@ -301,7 +309,12 @@ func (w *JobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *batchv1
 	if err != nil {
 		return nil, err
 	}
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldJob, newJob)
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 func (w *JobWebhook) validateUpdate(ctx context.Context, oldJob, newJob *Job) (field.ErrorList, error) {

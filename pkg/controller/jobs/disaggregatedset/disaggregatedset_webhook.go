@@ -103,6 +103,11 @@ func (wh *Webhook) Default(ctx context.Context, ds *disaggregatedsetv1.Disaggreg
 			return err
 		}
 	}
+	if oldDS == nil || noReadyReplicas(oldDS) {
+		if err := jobframework.ApplyDefaultWalltimeForObject(ctx, wh.client, ds); err != nil {
+			return err
+		}
+	}
 
 	managed, err := wh.isManaged(ctx, ds)
 	if err != nil {
@@ -195,7 +200,13 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, ds *disaggregatedsetv1.Di
 	}
 	allErrs = append(allErrs, limitErrs...)
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotation(ds, wh.maxTimeoutOnWorkload)...)
-	return nil, allErrs.ToAggregate()
+	allErrs = append(allErrs, jobframework.ValidateObjectWalltimeLabels(ds)...)
+	warnings, wtErrs, err := jobframework.ValidateObjectWalltime(ctx, wh.client, ds, disaggregatedSetPodSets(ds))
+	if err != nil {
+		return nil, err
+	}
+	allErrs = append(allErrs, wtErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 func (wh *Webhook) ValidateUpdate(ctx context.Context, oldDS, newDS *disaggregatedsetv1.DisaggregatedSet) (admission.Warnings, error) {
@@ -241,7 +252,28 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldDS, newDS *disaggregat
 		}
 	}
 	allErrs = append(allErrs, validateImmutableRoles(oldDS, newDS, in)...)
-	return nil, allErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(ctx, wh.client, oldDS, newDS, disaggregatedSetPodSets(newDS), isSuspended)
+	if err != nil {
+		return nil, err
+	}
+	allErrs = append(allErrs, wtErrs...)
+	return warnings, allErrs.ToAggregate()
+}
+
+func disaggregatedSetPodSets(ds *disaggregatedsetv1.DisaggregatedSet) []kueue.PodSet {
+	roleSets := slicePodSets(ds)
+	out := make([]kueue.PodSet, 0, len(roleSets))
+	for _, rs := range roleSets {
+		if rs.template == nil {
+			continue
+		}
+		out = append(out, kueue.PodSet{
+			Name:     rs.name,
+			Count:    int32(rs.count),
+			Template: *rs.template.DeepCopy(),
+		})
+	}
+	return out
 }
 
 func (wh *Webhook) ValidateDelete(context.Context, *disaggregatedsetv1.DisaggregatedSet) (admission.Warnings, error) {

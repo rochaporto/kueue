@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/orderedgroups"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
+	"sigs.k8s.io/kueue/pkg/walltime"
 )
 
 // PodSetReplicaSize is a minimal representation of a PodSet for the
@@ -187,6 +188,13 @@ func MaximumExecutionTimeSeconds(job GenericJob) *int32 {
 // MaximumExecutionTimeSecondsForObject extracts and parses the maximum execution
 // time in seconds from the given object's labels.
 func MaximumExecutionTimeSecondsForObject(object client.Object) *int32 {
+	if features.Enabled(features.WalltimePolicy) {
+		secs, _, err := walltime.ParseObjectWalltimeLabels(object)
+		if err != nil {
+			return nil
+		}
+		return secs
+	}
 	strVal, found := object.GetLabels()[controllerconstants.MaxExecTimeSecondsLabel]
 	if !found {
 		return nil

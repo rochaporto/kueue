@@ -114,6 +114,9 @@ func (w *MpiJobWebhook) Default(ctx context.Context, obj *v2beta1.MPIJob) error 
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, mpiJob, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, mpiJob); err != nil {
+		return err
+	}
 
 	if features.Enabled(features.TopologyAwareScheduling) {
 		if expected, managed := expectedWorkerPodIndexOffset(mpiJob); managed && expected != "" {
@@ -144,10 +147,15 @@ func (w *MpiJobWebhook) ValidateCreate(ctx context.Context, obj *v2beta1.MPIJob)
 	if features.Enabled(features.TopologyAwareScheduling) {
 		validationErrs = append(validationErrs, validateWorkerPodIndexOffset(mpiJob)...)
 	}
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, mpiJob)
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
 	slices.SortFunc(validationErrs, func(a, b *field.Error) int {
 		return cmp.Compare(a.Field, b.Field)
 	})
-	return nil, validationErrs.ToAggregate()
+	return warnings, validationErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -166,10 +174,15 @@ func (w *MpiJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *v2be
 	if features.Enabled(features.TopologyAwareScheduling) {
 		allErrs = append(allErrs, validateWorkerPodIndexOffset(newMpiJob)...)
 	}
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldMpiJob, newMpiJob)
+	if err != nil {
+		return nil, err
+	}
+	allErrs = append(allErrs, wtErrs...)
 	slices.SortFunc(allErrs, func(a, b *field.Error) int {
 		return cmp.Compare(a.Field, b.Field)
 	})
-	return nil, allErrs.ToAggregate()
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type

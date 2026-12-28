@@ -48,6 +48,7 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&Topology{}, &TopologyList{},
 		&Workload{}, &WorkloadList{},
 		&WorkloadPriorityClass{}, &WorkloadPriorityClassList{},
+		&WalltimePolicy{}, &WalltimePolicyList{},
 	)
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 	return nil

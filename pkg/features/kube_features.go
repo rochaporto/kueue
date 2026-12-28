@@ -1128,6 +1128,16 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// Enables the WalltimePolicy CRD, human-readable walltime duration translation
+	// and defaulting with admission warnings, static duration/maxPerJob validation
+	// webhooks, Workload.status.expiresAt visibility, and pre-expiry observability.
+	WalltimePolicy featuregate.Feature = "WalltimePolicy"
+
+	// Enables stateless in-flight resource-time quotas (WalltimePolicy.spec.inFlightLimit,
+	// Slurm GrpTRESRunMins) evaluated in Kueue's core scheduling loop before QuotaReserved.
+	// Requires WalltimePolicy to be enabled.
+	InFlightResourceTimeQuotas featuregate.Feature = "InFlightResourceTimeQuotas"
 )
 
 func init() {
@@ -1187,6 +1197,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
+	InFlightResourceTimeQuotas:                          {WalltimePolicy},
 }
 
 // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
@@ -1738,6 +1749,14 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	WalltimePolicy: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	InFlightResourceTimeQuotas: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }

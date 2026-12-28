@@ -119,6 +119,11 @@ func (wh *Webhook) Default(ctx context.Context, obj *leaderworkersetv1.LeaderWor
 			return err
 		}
 	}
+	if oldLWSObj == nil || oldLWSObj.Status.ReadyReplicas == 0 {
+		if err := jobframework.ApplyDefaultWalltimeForObject(ctx, wh.client, obj); err != nil {
+			return err
+		}
+	}
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
 		ctx,
 		lws.Object(),
@@ -151,6 +156,14 @@ func (wh *Webhook) podTemplateSpecDefault(
 	}
 	if priorityClass := jobframework.WorkloadPriorityClassName(lws.Object()); priorityClass != "" {
 		podTemplateSpec.Labels[constants.WorkloadPriorityClassLabel] = priorityClass
+	}
+	if features.Enabled(features.WalltimePolicy) {
+		if wt := lws.Labels[constants.WalltimeLabel]; wt != "" {
+			podTemplateSpec.Labels[constants.WalltimeLabel] = wt
+		}
+		if maxExec := lws.Labels[constants.MaxExecTimeSecondsLabel]; maxExec != "" {
+			podTemplateSpec.Labels[constants.MaxExecTimeSecondsLabel] = maxExec
+		}
 	}
 
 	if podTemplateSpec.Annotations == nil {
@@ -209,8 +222,15 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, obj *leaderworkersetv1.Le
 		return nil, err
 	}
 	validationErrs = append(validationErrs, groupIdentityErrs...)
+	validationErrs = append(validationErrs, jobframework.ValidateObjectWalltimeLabels(lws.Object())...)
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltime(ctx, wh.client, lws.Object(), lwsPodSets(obj))
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	validationErrs = append(validationErrs, wtErrs...)
 
-	return nil, validationErrs.ToAggregate()
+	return warnings, validationErrs.ToAggregate()
 }
 
 func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderworkersetv1.LeaderWorkerSet) (warnings admission.Warnings, err error) {
@@ -301,7 +321,41 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderwor
 		}
 	}
 
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
+		ctx, wh.client, oldLeaderWorkerSet.Object(), newLeaderWorkerSet.Object(), lwsPodSets(newObj), isSuspended,
+	)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	allErrs = append(allErrs, wtErrs...)
+
 	return warnings, allErrs.ToAggregate()
+}
+
+func lwsPodSets(lws *leaderworkersetv1.LeaderWorkerSet) []kueue.PodSet {
+	replicas := ptr.Deref(lws.Spec.Replicas, 1)
+	size := ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1)
+	if lws.Spec.LeaderWorkerTemplate.LeaderTemplate != nil {
+		workerCount := replicas * max(size-1, 0)
+		return []kueue.PodSet{
+			{
+				Name:     leaderPodSetName,
+				Count:    replicas,
+				Template: *lws.Spec.LeaderWorkerTemplate.LeaderTemplate.DeepCopy(),
+			},
+			{
+				Name:     workerPodSetName,
+				Count:    workerCount,
+				Template: *lws.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy(),
+			},
+		}
+	}
+	return []kueue.PodSet{{
+		Name:     workerPodSetName,
+		Count:    replicas * size,
+		Template: *lws.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy(),
+	}}
 }
 
 func (wh *Webhook) ValidateDelete(_ context.Context, _ *leaderworkersetv1.LeaderWorkerSet) (warnings admission.Warnings, err error) {

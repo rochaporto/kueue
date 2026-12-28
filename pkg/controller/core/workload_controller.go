@@ -24,6 +24,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -36,6 +37,8 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -76,6 +79,7 @@ import (
 	stringsutils "sigs.k8s.io/kueue/pkg/util/strings"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
+	"sigs.k8s.io/kueue/pkg/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
@@ -106,6 +110,7 @@ var (
 		kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
 		kueue.WorkloadQuotaReservedReasonWaitingForPodsReady,
 		kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+		kueue.WorkloadQuotaReservedReasonInFlightWalltimeLimitExceeded,
 		kueue.PreemptionGated,
 	)
 )
@@ -405,6 +410,13 @@ func WithResourceFormatter(value *resources.ResourceFormatter) Option {
 	}
 }
 
+// WithWorkloadWalltimeStore sets the in-memory WalltimePolicy store used for pre-expiry warning lead times.
+func WithWorkloadWalltimeStore(value *walltime.Store) Option {
+	return func(r *WorkloadReconciler) {
+		r.walltimeStore = value
+	}
+}
+
 type WorkloadUpdateWatcher interface {
 	NotifyWorkloadUpdate(oldWl, newWl *kueue.Workload)
 }
@@ -429,6 +441,8 @@ type WorkloadReconciler struct {
 	preemptionExpectations    *expectations.Store
 	customLabels              *metrics.CustomLabels
 	resourceFormatter         *resources.ResourceFormatter
+	walltimeStore             *walltime.Store
+	warnedExpiry              sync.Map
 }
 
 var _ reconcile.Reconciler = (*WorkloadReconciler)(nil)
@@ -1225,10 +1239,17 @@ func isDisabledRequeuedByReason(w *kueue.Workload, reason string) bool {
 // reconcileMaxExecutionTime deactivates the workload if its MaximumExecutionTimeSeconds is exceeded or returns a retry after value.
 func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *kueue.Workload) (time.Duration, error) {
 	admittedCondition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
+	cqName := ""
+	if wl.Status.Admission != nil {
+		cqName = string(wl.Status.Admission.ClusterQueue)
+	}
 	// A deactivated Workload keeps its Admitted condition until the Job controller releases the
 	// quota reservation, so without the IsActive check this would re-target it — and re-emit the
 	// warning — on every reconcile once the deactivation cleared the DeactivationTarget.
 	if !workload.IsActive(wl) || admittedCondition == nil || admittedCondition.Status != metav1.ConditionTrue || wl.Spec.MaximumExecutionTimeSeconds == nil {
+		if features.Enabled(features.WalltimePolicy) && cqName != "" {
+			metrics.ClearWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), cqName, wl.Name)
+		}
 		return 0, nil
 	}
 
@@ -1238,6 +1259,30 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 		admittedCondition.LastTransitionTime.Time,
 	)
 	if remainingTime > 0 {
+		if features.Enabled(features.WalltimePolicy) {
+			// Persist static expiresAt once per Admitted transition (zero etcd write churn).
+			if expectedExpiresAt := walltime.ComputeExpiresAt(wl); expectedExpiresAt != nil &&
+				(wl.Status.ExpiresAt == nil || !wl.Status.ExpiresAt.Equal(expectedExpiresAt)) {
+				if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+					if wl.Status.ExpiresAt != nil && wl.Status.ExpiresAt.Equal(expectedExpiresAt) {
+						return false, nil
+					}
+					wl.Status.ExpiresAt = expectedExpiresAt
+					return true, nil
+				}); err != nil {
+					return 0, err
+				}
+			}
+
+			metrics.ReportWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), cqName, wl.Name, remainingTime.Seconds())
+
+			if leadTime := r.resolveWarningLeadTime(ctx, wl); leadTime > 0 {
+				if remainingTime > leadTime {
+					return remainingTime - leadTime, nil
+				}
+				r.emitPreExpiryWarningOnce(wl, admittedCondition.LastTransitionTime.Time, remainingTime)
+			}
+		}
 		return remainingTime, nil
 	}
 
@@ -1248,10 +1293,17 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 				wl.Status.AccumulatedPastExecutionTimeSeconds = nil
 				updated = true
 			}
+			if features.Enabled(features.WalltimePolicy) && wl.Status.ExpiresAt != nil {
+				wl.Status.ExpiresAt = nil
+				updated = true
+			}
 			return updated, nil
 		})
 		if err != nil {
 			return 0, err
+		}
+		if features.Enabled(features.WalltimePolicy) && cqName != "" {
+			metrics.ClearWorkloadWalltimeRemaining(wl.Namespace, string(wl.Spec.QueueName), cqName, wl.Name)
 		}
 		r.recorder.Eventf(
 			wl,
@@ -1264,6 +1316,64 @@ func (r *WorkloadReconciler) reconcileMaxExecutionTime(ctx context.Context, wl *
 		)
 	}
 	return 0, nil
+}
+
+func (r *WorkloadReconciler) resolveWarningLeadTime(ctx context.Context, wl *kueue.Workload) time.Duration {
+	if r.walltimeStore == nil {
+		return 0
+	}
+	policies := r.walltimeStore.List()
+	if len(policies) == 0 {
+		return 0
+	}
+	priorityClassName := ""
+	if wl.Spec.PriorityClassRef != nil && wl.Spec.PriorityClassRef.Kind == kueue.WorkloadPriorityClassKind {
+		priorityClassName = wl.Spec.PriorityClassRef.Name
+	}
+	hierarchy, err := walltime.BuildHierarchyFromClient(ctx, r.client, wl.Namespace, wl.Spec.QueueName, priorityClassName)
+	if err != nil {
+		return 0
+	}
+	eff := walltime.ResolveEffectivePolicy(policies, hierarchy)
+	if eff == nil || eff.WarningLeadTime == nil {
+		return 0
+	}
+	return eff.WarningLeadTime.Duration
+}
+
+func (r *WorkloadReconciler) emitPreExpiryWarningOnce(wl *kueue.Workload, admittedAt time.Time, remaining time.Duration) {
+	key := fmt.Sprintf("%s/%d", wl.UID, admittedAt.Unix())
+	if _, alreadyWarned := r.warnedExpiry.LoadOrStore(key, struct{}{}); alreadyWarned {
+		return
+	}
+	msg := fmt.Sprintf("Workload walltime expiring in %s; checkpoint or save work before eviction", walltime.FormatDuration(remaining))
+	r.recorder.Eventf(
+		wl,
+		nil,
+		corev1.EventTypeWarning,
+		kueue.WorkloadWalltimeExpiringSoon,
+		kueue.WorkloadWalltimeExpiringSoon,
+		"%s",
+		msg,
+	)
+	if ownerRef := metav1.GetControllerOf(wl); ownerRef != nil {
+		if gv, err := schema.ParseGroupVersion(ownerRef.APIVersion); err == nil {
+			owner := &unstructured.Unstructured{}
+			owner.SetGroupVersionKind(gv.WithKind(ownerRef.Kind))
+			owner.SetNamespace(wl.Namespace)
+			owner.SetName(ownerRef.Name)
+			owner.SetUID(ownerRef.UID)
+			r.recorder.Eventf(
+				owner,
+				wl,
+				corev1.EventTypeWarning,
+				kueue.WorkloadWalltimeExpiringSoon,
+				kueue.WorkloadWalltimeExpiringSoon,
+				"%s",
+				msg,
+			)
+		}
+	}
 }
 
 // buildAdmissionChecksMessage formats a human-readable message

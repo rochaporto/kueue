@@ -31,10 +31,12 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/podset"
@@ -42,14 +44,19 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
-type WorkloadWebhook struct{}
+type WorkloadWebhook struct {
+	client client.Client
+}
 
 func setupWebhookForWorkload(mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) error {
-	wh := &WorkloadWebhook{}
+	wh := &WorkloadWebhook{
+		client: mgr.GetClient(),
+	}
 	return ctrl.NewWebhookManagedBy(mgr, &kueue.Workload{}).
 		WithDefaulter(wh).
 		WithValidator(wh).
@@ -86,7 +93,17 @@ var _ admission.Validator[*kueue.Workload] = &WorkloadWebhook{}
 func (w *WorkloadWebhook) ValidateCreate(ctx context.Context, wl *kueue.Workload) (admission.Warnings, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("workload-webhook")
 	log.V(5).Info("Validating create")
-	return nil, ValidateWorkload(wl, nil).ToAggregate()
+	allErrs := ValidateWorkload(wl, nil)
+	var warnings admission.Warnings
+	if features.Enabled(features.WalltimePolicy) && w.client != nil {
+		wtWarnings, wtErrs, err := validateWorkloadWalltimePolicies(ctx, w.client, wl)
+		if err != nil {
+			return nil, err
+		}
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+	}
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -98,7 +115,21 @@ func (w *WorkloadWebhook) ValidateUpdate(ctx context.Context, oldWL, newWL *kueu
 		// worth a trace is the one that was already like this and goes through.
 		log.V(3).Info("Workload already reserves quota with no admission recorded, letting the update through so it can converge")
 	}
-	return nil, ValidateWorkloadUpdate(newWL, oldWL).ToAggregate()
+	allErrs := ValidateWorkloadUpdate(newWL, oldWL)
+	var warnings admission.Warnings
+	if features.Enabled(features.WalltimePolicy) && w.client != nil &&
+		(!workload.IsAdmitted(oldWL) && !workload.HasQuotaReservation(oldWL) ||
+			ptr.Deref(oldWL.Spec.MaximumExecutionTimeSeconds, 0) != ptr.Deref(newWL.Spec.MaximumExecutionTimeSeconds, 0) ||
+			oldWL.Spec.QueueName != newWL.Spec.QueueName ||
+			!equality.Semantic.DeepEqual(oldWL.Spec.PriorityClassRef, newWL.Spec.PriorityClassRef)) {
+		wtWarnings, wtErrs, err := validateWorkloadWalltimePolicies(ctx, w.client, newWL)
+		if err != nil {
+			return nil, err
+		}
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+	}
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type
@@ -480,8 +511,52 @@ func ValidateWorkloadUpdate(newObj, oldObj *kueue.Workload) field.ErrorList {
 	if features.Enabled(features.AdmissionGatedBy) {
 		allErrs = append(allErrs, webhook.ValidateAdmissionGatedByAnnotationOnUpdate(oldObj, newObj)...)
 	}
+	if features.Enabled(features.WalltimePolicy) {
+		allErrs = append(allErrs, validateMaxExecutionTimeUpdate(newObj, oldObj, specPath.Child("maximumExecutionTimeSeconds"))...)
+	}
 
 	return allErrs
+}
+
+// validateMaxExecutionTimeUpdate enforces KEP 1 post-admission immutability: once a Workload
+// is Admitted (or reserves quota), its maximumExecutionTimeSeconds cannot be increased or removed.
+func validateMaxExecutionTimeUpdate(newObj, oldObj *kueue.Workload, path *field.Path) field.ErrorList {
+	if !workload.IsAdmitted(oldObj) && !workload.HasQuotaReservation(oldObj) {
+		return nil
+	}
+	oldVal := oldObj.Spec.MaximumExecutionTimeSeconds
+	newVal := newObj.Spec.MaximumExecutionTimeSeconds
+	if oldVal == nil && newVal == nil {
+		return nil
+	}
+	if oldVal != nil && newVal == nil {
+		return field.ErrorList{field.Invalid(path, nil, "maximumExecutionTimeSeconds cannot be removed after admission")}
+	}
+	if oldVal != nil && newVal != nil && *newVal > *oldVal {
+		return field.ErrorList{field.Invalid(path, *newVal, fmt.Sprintf("maximumExecutionTimeSeconds cannot be increased after admission (was %d)", *oldVal))}
+	}
+	return nil
+}
+
+func validateWorkloadWalltimePolicies(ctx context.Context, c client.Reader, wl *kueue.Workload) (admission.Warnings, field.ErrorList, error) {
+	policies, err := walltime.ListPoliciesFromClient(ctx, c)
+	if err != nil || len(policies) == 0 {
+		return nil, nil, err
+	}
+	priorityClassName := ""
+	if wl.Spec.PriorityClassRef != nil && wl.Spec.PriorityClassRef.Kind == kueue.WorkloadPriorityClassKind {
+		priorityClassName = wl.Spec.PriorityClassRef.Name
+	}
+	hierarchy, err := walltime.BuildHierarchyFromClient(ctx, c, wl.Namespace, wl.Spec.QueueName, priorityClassName)
+	if err != nil {
+		return nil, nil, err
+	}
+	eff := walltime.ResolveEffectivePolicy(policies, hierarchy)
+	valRes := walltime.ValidateStaticLimits(eff, wl.Spec.MaximumExecutionTimeSeconds, wl.Spec.PodSets, field.NewPath("spec", "maximumExecutionTimeSeconds"))
+	for _, d := range valRes.Decisions {
+		metrics.ReportWalltimePolicyDecision(d.Policy, string(d.Mode), d.Action, d.Reason)
+	}
+	return admission.Warnings(valRes.Warnings), valRes.Errors, nil
 }
 
 // validateAdmissionUpdate validates that admission can be set or unset, but the

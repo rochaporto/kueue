@@ -100,6 +100,9 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster) 
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, job); err != nil {
+		return err
+	}
 
 	if isAnElasticJob(obj) {
 		// Ensure that the PodSchedulingGate is present in the RayCluster's pod Templates for its Head and all its Workers
@@ -131,7 +134,12 @@ func (w *RayClusterWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayCl
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, ValidateElasticJobTopologyRequest(obj, &obj.Spec, headGroupMetaPath, workerGroupSpecsPath)...)
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, fromObject(obj))
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 // returns whether the RayCluster is an elastic job or not
@@ -245,7 +253,12 @@ func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
-	return nil, allErrors.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldJob, newJob)
+	if err != nil {
+		return nil, err
+	}
+	allErrors = append(allErrors, wtErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

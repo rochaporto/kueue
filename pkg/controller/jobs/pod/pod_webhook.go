@@ -201,6 +201,9 @@ func (w *PodWebhook) Default(ctx context.Context, obj *corev1.Pod) error {
 		if err := pod.addRoleHash(); err != nil {
 			return err
 		}
+		if err := jobframework.ApplyDefaultWalltime(ctx, w.client, pod); err != nil {
+			return err
+		}
 		// copy back changes to the object
 		pod.pod.DeepCopyInto(obj)
 	}
@@ -227,6 +230,12 @@ func (w *PodWebhook) ValidateCreate(ctx context.Context, obj *corev1.Pod) (admis
 	if warn := warningForPodManagedLabel(w.integrationManager, pod); warn != "" {
 		warnings = append(warnings, warn)
 	}
+	if wtWarnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, pod); err != nil {
+		return warnings, err
+	} else {
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+	}
 
 	return warnings, allErrs.ToAggregate()
 }
@@ -252,6 +261,12 @@ func (w *PodWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *corev1.
 		if warn := warningForPodManagedLabel(w.integrationManager, newPod); warn != "" {
 			warnings = append(warnings, warn)
 		}
+	}
+	if wtWarnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldPod, newPod); err != nil {
+		return warnings, err
+	} else {
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
 	}
 
 	return warnings, allErrs.ToAggregate()

@@ -61,6 +61,11 @@ const (
 	// MaxExecTimeSecondsLabel is the label key in the job that holds the maximum execution time.
 	MaxExecTimeSecondsLabel = `kueue.x-k8s.io/max-exec-time-seconds`
 
+	// WalltimeLabel is the label key in the job that holds a human-readable execution time
+	// duration (e.g., "10h", "3d", "1h30m"), translated to maximumExecutionTimeSeconds when
+	// the WalltimePolicy feature gate is enabled.
+	WalltimeLabel = `kueue.x-k8s.io/walltime`
+
 	// SafeToForcefullyDeleteAnnotationKey is the annotation key that controls whether a pod opted in to FailureRecoveryPolicy.
 	SafeToForcefullyDeleteAnnotationKey = "kueue.x-k8s.io/safe-to-forcefully-delete"
 	// SafeToForcefullyDeleteAnnotationValue is the value of that annotation that enables FailureRecoveryPolicy for that pod.

@@ -66,6 +66,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/wait"
+	"sigs.k8s.io/kueue/pkg/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
@@ -98,6 +99,7 @@ type Scheduler struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	walltimeStore                       *walltime.Store
 
 	// schedulingCycle identifies the number of scheduling
 	// attempts since the last restart.
@@ -117,6 +119,7 @@ type options struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	walltimeStore                       *walltime.Store
 }
 
 // Option configures the reconciler.
@@ -216,6 +219,14 @@ func WithFailedTASReplacementRecoveryTimeout(timeout *time.Duration) Option {
 	}
 }
 
+// WithWalltimeStore sets the in-memory WalltimePolicy store used to evaluate
+// inFlightLimit quotas (GrpTRESRunMins) during scheduling.
+func WithWalltimeStore(store *walltime.Store) Option {
+	return func(o *options) {
+		o.walltimeStore = store
+	}
+}
+
 func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recorder events.EventRecorder, opts ...Option) *Scheduler {
 	options := defaultOptions
 	for _, opt := range opts {
@@ -255,6 +266,7 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		resourceFormatter:                   options.resourceFormatter,
 		refillBudget:                        options.refillBudget,
 		failedTASReplacementRecoveryTimeout: options.failedTASReplacementRecoveryTimeout,
+		walltimeStore:                       options.walltimeStore,
 	}
 	return s
 }
@@ -440,10 +452,11 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	phaseStartTime = s.clock.Now()
 	preemptedWorkloads := make(preemption.PreemptedWorkloads)
 	skippedPreemptions := make(map[kueue.ClusterQueueReference]int)
+	var inCycleAdmitted []*kueue.Workload
 	refill := s.newRefillPass(iterator, snapshot)
 	for iterator.hasNext() {
 		e := iterator.pop()
-		s.processEntry(ctx, e, snapshot, preemptedWorkloads, skippedPreemptions)
+		s.processEntry(ctx, e, snapshot, preemptedWorkloads, skippedPreemptions, &inCycleAdmitted)
 		refill.afterEntryProcessed(ctx, e)
 	}
 
@@ -519,6 +532,7 @@ func (s *Scheduler) processEntry(
 	snapshot *schdcache.Snapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads,
 	skippedPreemptions map[kueue.ClusterQueueReference]int,
+	inCycleAdmitted *[]*kueue.Workload,
 ) {
 	cq := snapshot.ClusterQueue(e.ClusterQueue)
 	log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)))
@@ -529,6 +543,16 @@ func (s *Scheduler) processEntry(
 	log.V(3).Info("Attempting to schedule workload")
 
 	if s.skipForAdmittedVariant(log, e, snapshot, cq) {
+		return
+	}
+
+	// Evaluate stateless in-flight resource-time quotas (GrpTRESRunMins) before
+	// reserving spatial QuotaReserved or issuing preemptions (non-preempting in v1).
+	var admittedThisCycle []*kueue.Workload
+	if inCycleAdmitted != nil {
+		admittedThisCycle = *inCycleAdmitted
+	}
+	if s.checkInFlightWalltimeLimit(ctx, log, e, snapshot, admittedThisCycle) {
 		return
 	}
 
@@ -610,8 +634,13 @@ func (s *Scheduler) processEntry(
 	}
 
 	e.markNominated()
-	if err := s.admit(ctx, e, cq, oldWorkloadSlice); err != nil {
+	admittedWl, err := s.admit(ctx, e, cq, oldWorkloadSlice)
+	if err != nil {
 		e.inadmissibleMsg = fmt.Sprintf("Failed to admit workload: %v", err)
+		return
+	}
+	if inCycleAdmitted != nil && admittedWl != nil && workload.IsAdmitted(admittedWl) {
+		*inCycleAdmitted = append(*inCycleAdmitted, admittedWl)
 	}
 }
 
@@ -1300,7 +1329,7 @@ func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *sc
 // the entry, and asynchronously updates the object in the apiserver after
 // assuming it in the cache.
 // Note: this does not necessarily make the workload "admitted".
-func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQueueSnapshot, oldWorkloadSlice *preemption.Target) error {
+func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQueueSnapshot, oldWorkloadSlice *preemption.Target) (*kueue.Workload, error) {
 	log := ctrl.LoggerFrom(ctx)
 	admission := &kueue.Admission{
 		ClusterQueue:      e.ClusterQueue,
@@ -1310,7 +1339,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	consideredStr := flavorassigner.FormatFlavorAssignmentAttemptsForEvents(e.assignment)
 	cacheWl, err := s.assumeWorkload(ctx, log, e, cq, admission)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	newWorkload := e.Obj.DeepCopy()
@@ -1366,7 +1395,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 		s.requeueAndUpdate(ctx, *e)
 	})
 
-	return nil
+	return cacheWl, nil
 }
 
 func (s *Scheduler) patchWorkloadAdmission(

@@ -89,6 +89,9 @@ func (w *BaseWebhook[T]) Default(ctx context.Context, obj T) error {
 	if err := ApplyDefaultForManagedBy(ctx, job, w.Cache, w.Client, w.ManagedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := ApplyDefaultWalltime(ctx, w.Client, job); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -98,14 +101,21 @@ func (w *BaseWebhook[T]) ValidateCreate(ctx context.Context, obj T) (admission.W
 	log := ctrl.LoggerFrom(ctx)
 	log.V(5).Info("Validating create")
 	allErrs := ValidateJobOnCreate(job, w.MaxTimeoutOnWorkload)
+	var warnings admission.Warnings
+	if wtWarnings, wtErrs, err := ValidateJobWalltime(ctx, w.Client, job); err != nil {
+		return nil, err
+	} else {
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+	}
 	if jobWithValidation, ok := job.(JobWithCustomValidation); ok {
 		validationErrs, err := jobWithValidation.ValidateOnCreate(ctx)
 		if err != nil {
-			return nil, err
+			return warnings, err
 		}
 		allErrs = append(allErrs, validationErrs...)
 	}
-	return nil, allErrs.ToAggregate()
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -115,14 +125,21 @@ func (w *BaseWebhook[T]) ValidateUpdate(ctx context.Context, oldObj, newObj T) (
 	log := ctrl.LoggerFrom(ctx)
 	log.V(5).Info("Validating update")
 	allErrs := ValidateJobOnUpdate(oldJob, newJob, w.Queues.DefaultLocalQueueExist, w.MaxTimeoutOnWorkload)
+	var warnings admission.Warnings
+	if wtWarnings, wtErrs, err := ValidateJobWalltimeOnUpdate(ctx, w.Client, oldJob, newJob); err != nil {
+		return nil, err
+	} else {
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+	}
 	if jobWithValidation, ok := newJob.(JobWithCustomValidation); ok {
 		validationErrs, err := jobWithValidation.ValidateOnUpdate(ctx, oldJob)
 		if err != nil {
-			return nil, err
+			return warnings, err
 		}
 		allErrs = append(allErrs, validationErrs...)
 	}
-	return nil, allErrs.ToAggregate()
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

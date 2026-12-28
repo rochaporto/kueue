@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -44,6 +45,12 @@ func Setup(mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) (string, erro
 
 	if err := setupWebhookForLocalQueue(mgr, roleTracker); err != nil {
 		return "LocalQueue", err
+	}
+
+	if features.Enabled(features.WalltimePolicy) {
+		if err := setupWebhookForWalltimePolicy(mgr, roleTracker); err != nil {
+			return "WalltimePolicy", err
+		}
 	}
 
 	return "", nil

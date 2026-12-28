@@ -2019,6 +2019,9 @@ func Register() {
 	if features.Enabled(features.LocalQueueMetrics) {
 		RegisterLQMetrics()
 	}
+	if features.Enabled(features.WalltimePolicy) {
+		RegisterWalltimeMetrics()
+	}
 
 	// Feature gates are finalized only after the --feature-gates flag and the
 	// configuration file are merged, which happens long after this package is

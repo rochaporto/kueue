@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
@@ -97,6 +98,11 @@ func (wh *Webhook) Default(ctx context.Context, obj *appsv1.Deployment) error {
 			return err
 		}
 	}
+	if oldDeploymentObj == nil || oldDeploymentObj.Status.ReadyReplicas == 0 {
+		if err := jobframework.ApplyDefaultWalltimeForObject(ctx, wh.client, deployment.Object()); err != nil {
+			return err
+		}
+	}
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
 		ctx,
 		deployment.Object(),
@@ -123,6 +129,14 @@ func (wh *Webhook) Default(ctx context.Context, obj *appsv1.Deployment) error {
 		}
 		if priorityClass := jobframework.WorkloadPriorityClassName(deployment.Object()); priorityClass != "" {
 			deployment.Spec.Template.Labels[controllerconstants.WorkloadPriorityClassLabel] = priorityClass
+		}
+		if features.Enabled(features.WalltimePolicy) {
+			if wt := deployment.Labels[controllerconstants.WalltimeLabel]; wt != "" {
+				deployment.Spec.Template.Labels[controllerconstants.WalltimeLabel] = wt
+			}
+			if maxExec := deployment.Labels[controllerconstants.MaxExecTimeSecondsLabel]; maxExec != "" {
+				deployment.Spec.Template.Labels[controllerconstants.MaxExecTimeSecondsLabel] = maxExec
+			}
 		}
 		if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 			if wfprAnnotationValue := deployment.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation]; wfprAnnotationValue != "" {
@@ -153,8 +167,15 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, obj *appsv1.Deployment) (
 	}
 
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotation(deployment.Object(), wh.maxTimeoutOnWorkload)...)
+	allErrs = append(allErrs, jobframework.ValidateObjectWalltimeLabels(deployment.Object())...)
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltime(ctx, wh.client, deployment.Object(), deploymentPodSets(obj))
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	allErrs = append(allErrs, wtErrs...)
 
-	return nil, allErrs.ToAggregate()
+	return warnings, allErrs.ToAggregate()
 }
 
 var (
@@ -192,8 +213,28 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *appsv1.De
 	}
 
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldDeployment.Object(), newDeployment.Object(), wh.maxTimeoutOnWorkload)...)
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
+		ctx, wh.client, oldDeployment.Object(), newDeployment.Object(), deploymentPodSets(newObj), oldDeployment.Status.ReadyReplicas == 0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	allErrs = append(allErrs, wtErrs...)
 
 	return warnings, allErrs.ToAggregate()
+}
+
+func deploymentPodSets(d *appsv1.Deployment) []kueue.PodSet {
+	count := int32(1)
+	if d.Spec.Replicas != nil {
+		count = *d.Spec.Replicas
+	}
+	return []kueue.PodSet{{
+		Name:     kueue.DefaultPodSetName,
+		Count:    count,
+		Template: *d.Spec.Template.DeepCopy(),
+	}}
 }
 
 func (wh *Webhook) ValidateDelete(context.Context, *appsv1.Deployment) (warnings admission.Warnings, err error) {

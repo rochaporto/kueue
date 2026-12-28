@@ -92,6 +92,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/version"
 	"sigs.k8s.io/kueue/pkg/visibility"
+	"sigs.k8s.io/kueue/pkg/walltime"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -336,6 +337,11 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		})
 	}
 
+	var walltimeStore *walltime.Store
+	if features.Enabled(features.WalltimePolicy) {
+		walltimeStore = walltime.NewStore()
+	}
+
 	controllerOpts := core.SetupControllersOpts{
 		RoleTracker:               roleTracker,
 		PreemptionExpectations:    preemptionExpectations,
@@ -346,6 +352,7 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		ResourceFormatter:         resourceFormatter,
 		ResourceSliceAPIAvailable: resourceSliceAPIAvailable,
 		ClusterProfileCRDPresent:  clusterProfileCRDPresent,
+		WalltimeStore:             walltimeStore,
 	}
 	if err := setupControllers(ctx, mgr, cCache, queues, &cfg, serverVersionFetcher, integrationManager, controllerOpts); err != nil {
 		return fmt.Errorf("unable to setup controllers: %w", err)
@@ -368,7 +375,7 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		}()
 	}
 
-	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter); err != nil {
+	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter, walltimeStore); err != nil {
 		return fmt.Errorf("could not setup scheduler: %w", err)
 	}
 
@@ -643,6 +650,7 @@ func setupScheduler(
 	preemptionLimitTracker *limits.PreemptionLimitTracker,
 	customLabels *metrics.CustomLabels,
 	resourceFormatter *resources.ResourceFormatter,
+	walltimeStore *walltime.Store,
 ) error {
 	sched := scheduler.New(
 		queues,
@@ -659,6 +667,7 @@ func setupScheduler(
 		scheduler.WithCustomLabels(customLabels),
 		scheduler.WithResourceFormatter(resourceFormatter),
 		scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(cfg.WaitForPodsReady)),
+		scheduler.WithWalltimeStore(walltimeStore),
 	)
 	if err := mgr.Add(sched); err != nil {
 		return fmt.Errorf("unable to add scheduler to manager: %w", err)

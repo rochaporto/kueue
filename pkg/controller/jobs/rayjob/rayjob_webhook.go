@@ -96,6 +96,9 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, job); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -119,7 +122,12 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (
 		submitterMetaPath := field.NewPath("spec", "submitterPodTemplate", "metadata")
 		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, &obj.Spec.SubmitterPodTemplate.ObjectMeta)...)
 	}
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, fromObject(obj))
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
@@ -204,7 +212,12 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
-	return nil, allErrors.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldJob, newJob)
+	if err != nil {
+		return nil, err
+	}
+	allErrors = append(allErrors, wtErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

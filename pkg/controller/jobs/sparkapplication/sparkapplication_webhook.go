@@ -110,6 +110,9 @@ func (w *SparkApplicationWebhook) Default(ctx context.Context, obj *sparkv1beta2
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if err := jobframework.ApplyDefaultWalltime(ctx, w.client, job); err != nil {
+		return err
+	}
 
 	if isAnElasticJob(obj) {
 		// The Spark driver creates executors on its own, so they must wait for
@@ -156,7 +159,12 @@ func (w *SparkApplicationWebhook) ValidateCreate(ctx context.Context, obj *spark
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
 		validationErrs = append(validationErrs, validatePartialPreemptionMinRetainedCount(fromObject(obj))...)
 	}
-	return nil, validationErrs.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltime(ctx, w.client, fromObject(obj))
+	if err != nil {
+		return nil, err
+	}
+	validationErrs = append(validationErrs, wtErrs...)
+	return warnings, validationErrs.ToAggregate()
 }
 
 // validateElasticJobTopologyRequest rejects required or preferred topology on the
@@ -308,7 +316,12 @@ func (w *SparkApplicationWebhook) ValidateUpdate(ctx context.Context, oldSparkAp
 		// above that maximum. A running app may still scale its executors below the floor.
 		allErrors = append(allErrors, validatePartialPreemptionMinRetainedCount(newApp)...)
 	}
-	return nil, allErrors.ToAggregate()
+	warnings, wtErrs, err := jobframework.ValidateJobWalltimeOnUpdate(ctx, w.client, oldApp, newApp)
+	if err != nil {
+		return nil, err
+	}
+	allErrors = append(allErrors, wtErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 // validatePartialPreemptionMinRetainedCount validates the

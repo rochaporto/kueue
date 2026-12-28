@@ -51,6 +51,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -63,6 +64,7 @@ var (
 	annotationsPath                         = metaPath.Child("annotations")
 	queueNameLabelPath                      = labelsPath.Key(constants.QueueLabel)
 	maxExecTimeLabelPath                    = labelsPath.Key(constants.MaxExecTimeSecondsLabel)
+	walltimeLabelPath                       = labelsPath.Key(constants.WalltimeLabel)
 	workloadPriorityClassNamePath           = labelsPath.Key(constants.WorkloadPriorityClassLabel)
 	prebuiltWorkloadLabelPath               = labelsPath.Key(constants.PrebuiltWorkloadLabel)
 	prebuiltWorkloadAnnotationPath          = annotationsPath.Key(constants.PrebuiltWorkloadAnnotation)
@@ -339,6 +341,19 @@ func ValidateWorkloadPriorityClassNameNotRemoved(oldObj, newObj client.Object) f
 }
 
 func validateCreateForMaxExecTime(job GenericJob) field.ErrorList {
+	if features.Enabled(features.WalltimePolicy) {
+		_, sourceLabel, err := walltime.ParseObjectWalltimeLabels(job.Object())
+		if err != nil {
+			path := maxExecTimeLabelPath
+			val := job.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
+			if sourceLabel == constants.WalltimeLabel {
+				path = walltimeLabelPath
+				val = job.Object().GetLabels()[constants.WalltimeLabel]
+			}
+			return field.ErrorList{field.Invalid(path, val, err.Error())}
+		}
+		return nil
+	}
 	if strVal, found := job.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]; found {
 		v, err := strconv.Atoi(strVal)
 		if err != nil {
@@ -360,13 +375,26 @@ func validateCreateForMaxExecTime(job GenericJob) field.ErrorList {
 }
 
 func validateUpdateForMaxExecTime(oldJob, newJob GenericJob) field.ErrorList {
+	var allErrs field.ErrorList
 	newValue, newFound := newJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
 	oldValue, oldFound := oldJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
-	if oldFound == newFound && oldValue == newValue {
+	maxExecChanged := oldFound != newFound || oldValue != newValue
+
+	newWalltime, newWalltimeFound := newJob.Object().GetLabels()[constants.WalltimeLabel]
+	oldWalltime, oldWalltimeFound := oldJob.Object().GetLabels()[constants.WalltimeLabel]
+	walltimeChanged := features.Enabled(features.WalltimePolicy) && (oldWalltimeFound != newWalltimeFound || oldWalltime != newWalltime)
+
+	if !maxExecChanged && !walltimeChanged {
 		return nil
 	}
 	if !newJob.IsSuspended() || !oldJob.IsSuspended() {
-		return field.ErrorList{field.Invalid(maxExecTimeLabelPath, newValue, apivalidation.FieldImmutableErrorMsg)}
+		if maxExecChanged {
+			allErrs = append(allErrs, field.Invalid(maxExecTimeLabelPath, newValue, apivalidation.FieldImmutableErrorMsg))
+		}
+		if walltimeChanged {
+			allErrs = append(allErrs, field.Invalid(walltimeLabelPath, newWalltime, apivalidation.FieldImmutableErrorMsg))
+		}
+		return allErrs
 	}
 	// Only a changed value is validated, so jobs already persisted with an invalid
 	// value stay updatable, e.g. for finalizer removal.

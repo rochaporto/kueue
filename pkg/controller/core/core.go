@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
+	"sigs.k8s.io/kueue/pkg/walltime"
 )
 
 const (
@@ -65,6 +66,9 @@ type SetupControllersOpts struct {
 	// ClusterQueueWatchers are notified of ClusterQueue changes after the
 	// built in watchers.
 	ClusterQueueWatchers []ClusterQueueUpdateWatcher
+	// WalltimeStore holds the in-memory cache of WalltimePolicy objects when the
+	// WalltimePolicy feature gate is enabled.
+	WalltimeStore *walltime.Store
 }
 
 // SetupControllers sets up the core controllers. It returns the name of the
@@ -137,6 +141,7 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 		WithDRABackedResources(opts.DRABackedResources),
 		WithResourceFormatter(opts.ResourceFormatter),
 		WithResourceSliceAPIAvailable(opts.ResourceSliceAPIAvailable),
+		WithWorkloadWalltimeStore(opts.WalltimeStore),
 	)
 	if features.Enabled(features.KueueDRAIntegration) {
 		qManager.SetDRAReconcileChannel(workloadRec.GetDRAReconcileChannel())
@@ -144,6 +149,17 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 
 	if err := workloadRec.SetupWithManager(mgr, cfg); err != nil {
 		return "Workload", err
+	}
+
+	if features.Enabled(features.WalltimePolicy) {
+		wtStore := opts.WalltimeStore
+		if wtStore == nil {
+			wtStore = walltime.NewStore()
+		}
+		wtRec := NewWalltimePolicyReconciler(mgr.GetClient(), wtStore, opts.RoleTracker)
+		if err := wtRec.SetupWithManager(mgr, cfg); err != nil {
+			return "WalltimePolicy", err
+		}
 	}
 
 	if opts.ResourceSliceAPIAvailable {

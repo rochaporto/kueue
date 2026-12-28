@@ -779,6 +779,13 @@ type WorkloadStatus struct {
 	// +optional
 	AccumulatedPastExecutionTimeSeconds *int32 `json:"accumulatedPastExecutionTimeSeconds,omitempty"`
 
+	// expiresAt holds the static RFC3339 timestamp when the currently Admitted workload will
+	// reach its maximumExecutionTimeSeconds limit. Written once upon each Admitted transition
+	// when the WalltimePolicy feature gate is enabled; cleared when the workload is no longer Admitted.
+	//
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
 	// schedulingStats tracks scheduling statistics
 	//
 	// +optional
@@ -1097,6 +1104,11 @@ const (
 	// failed when running the scheduling simulation.
 	WorkloadQuotaReservedReasonSimulationFailed = "SchedulingSimulationFailed"
 
+	// WorkloadQuotaReservedReasonInFlightWalltimeLimitExceeded indicates that the workload
+	// was not admitted because admitting it would exceed a WalltimePolicy inFlightLimit
+	// (Slurm GrpTRESRunMins) for one or more resources.
+	WorkloadQuotaReservedReasonInFlightWalltimeLimitExceeded = "InFlightWalltimeLimitExceeded"
+
 	// WorkloadAdmittedReasonNoReservation indicates that the workload has no reservation.
 	WorkloadAdmittedReasonNoReservation = "NoReservation"
 
@@ -1303,6 +1315,10 @@ const (
 	// WorkloadMaximumExecutionTimeExceeded indicates that the workload exceeded its
 	// maximum execution time.
 	WorkloadMaximumExecutionTimeExceeded = "MaximumExecutionTimeExceeded"
+
+	// WorkloadWalltimeExpiringSoon is the Event reason emitted when an admitted workload's
+	// remaining execution time drops to or below the governing WalltimePolicy warningLeadTime.
+	WorkloadWalltimeExpiringSoon = "WalltimeExpiringSoon"
 
 	// WorkloadWaitForStart indicates PodsReady=False before readiness when no current
 	// PodsScheduled=False observation applies, or when the Workload is not admitted.

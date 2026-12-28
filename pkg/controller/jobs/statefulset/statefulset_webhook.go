@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -103,6 +104,11 @@ func (wh *Webhook) Default(ctx context.Context, stsObj *appsv1.StatefulSet) erro
 			return err
 		}
 	}
+	if oldSTSObj == nil || oldSTSObj.Status.ReadyReplicas == 0 {
+		if err := jobframework.ApplyDefaultWalltimeForObject(ctx, wh.client, ss.Object()); err != nil {
+			return err
+		}
+	}
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
 		ctx,
 		ss.Object(),
@@ -151,8 +157,15 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, stsObj *appsv1.StatefulSe
 	if features.Enabled(features.TopologyAwareScheduling) {
 		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &sts.Spec.Template.ObjectMeta)...)
 	}
+	allErrs = append(allErrs, jobframework.ValidateObjectWalltimeLabels(sts.Object())...)
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltime(ctx, wh.client, sts.Object(), statefulSetPodSets(stsObj))
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	allErrs = append(allErrs, wtErrs...)
 
-	return nil, allErrs.ToAggregate()
+	return warnings, allErrs.ToAggregate()
 }
 
 var (
@@ -265,7 +278,28 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 		}
 	}
 
+	wtWarnings, wtErrs, err := jobframework.ValidateObjectWalltimeOnUpdate(
+		ctx, wh.client, oldStatefulSet.Object(), newStatefulSet.Object(), statefulSetPodSets(newSTSObj), isSuspended,
+	)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, wtWarnings...)
+	allErrs = append(allErrs, wtErrs...)
+
 	return warnings, allErrs.ToAggregate()
+}
+
+func statefulSetPodSets(s *appsv1.StatefulSet) []kueue.PodSet {
+	count := int32(1)
+	if s.Spec.Replicas != nil {
+		count = *s.Spec.Replicas
+	}
+	return []kueue.PodSet{{
+		Name:     kueue.DefaultPodSetName,
+		Count:    count,
+		Template: *s.Spec.Template.DeepCopy(),
+	}}
 }
 
 func (wh *Webhook) ValidateDelete(_ context.Context, _ *appsv1.StatefulSet) (warnings admission.Warnings, err error) {
