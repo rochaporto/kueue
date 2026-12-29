@@ -10,14 +10,14 @@
 - [Proposal](#proposal)
   - [User Stories](#user-stories)
     - [Story 1: Preventing Multi-Day Jobs from Locking Up Cluster Capacity](#story-1-preventing-multi-day-jobs-from-locking-up-cluster-capacity)
-    - [Story 2: Scaling Per-Tenant In-Flight Caps via `targetSelector`](#story-2-scaling-per-tenant-in-flight-caps-via-targetselector)
+    - [Story 2: Scaling Per-Tenant In-Flight Caps via <code>targetSelector</code>](#story-2-scaling-per-tenant-in-flight-caps-via-targetselector)
   - [Slurm Parity Mapping](#slurm-parity-mapping)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
   - [Architecture &amp; Core Scheduler Flow](#architecture--core-scheduler-flow)
   - [API Changes](#api-changes)
-  - [In-Flight Resource-Time Accounting (`GrpTRESRunMins`)](#in-flight-resource-time-accounting-grptresrunmins)
+  - [In-Flight Resource-Time Accounting (<code>GrpTRESRunMins</code>)](#in-flight-resource-time-accounting-grptresrunmins)
   - [Scheduler Integration, Burn-Down Timers &amp; Interactions](#scheduler-integration-burn-down-timers--interactions)
   - [Observability, RBAC &amp; Rollback](#observability-rbac--rollback)
   - [Feature Gates](#feature-gates)
@@ -32,8 +32,8 @@
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
-  - [Alternative 1: Enforcing `inFlightLimit` via `AdmissionCheck` (`State: Retry`)](#alternative-1-enforcing-inflightlimit-via-admissioncheck-state-retry)
-  - [Alternative 2: Integrating `inFlightLimit` into Kueue's Preemptor in Alpha](#alternative-2-integrating-inflightlimit-into-kueues-preemptor-in-alpha)
+  - [Alternative 1: Enforcing <code>inFlightLimit</code> via <code>AdmissionCheck</code> (<code>State: Retry</code>)](#alternative-1-enforcing-inflightlimit-via-admissioncheck-state-retry)
+  - [Alternative 2: Integrating <code>inFlightLimit</code> into Kueue's Preemptor in Alpha](#alternative-2-integrating-inflightlimit-into-kueues-preemptor-in-alpha)
 <!-- /toc -->
 
 ## Summary
@@ -50,9 +50,9 @@ Splitting `inFlightLimit` into **KEP 1B** isolates all `pkg/scheduler` hot-path 
 
 ### Goals
 
-- **100% additive API extension**: Add optional `spec.inFlightLimit` (`map[corev1.ResourceName]metav1.Duration`) to `WalltimePolicy`, scoping independently per matched `Cohort`, `ClusterQueue`, `LocalQueue`, or `WorkloadPriorityClass` (including per-object scoping for `targetSelector`).
+- **100% additive API extension**: Add optional `spec.inFlightLimit` (`[]ResourceTimeLimit`, keyed by `name` with integer `limitSeconds`—matching KEP 1A's `maxPerJob` and Kubernetes API Linter rules) to `WalltimePolicy`, scoping independently per matched `Cohort`, `ClusterQueue`, `LocalQueue`, or `WorkloadPriorityClass` (including per-object scoping for `targetSelector`).
 - **Stateless core admission gating (zero spatial quota starvation)**: Evaluate `inFlightLimit` inside Kueue's core admission cycle *before* reserving `QuotaReserved`, so blocked workloads never pin spatial GPUs or trigger `AdmissionCheck` `State: Retry` churn.
-- **Deterministic bounded-walltime invariant**: Enforce via CRD validation that any `WalltimePolicy` setting `inFlightLimit` also enforces bounded walltimes (`duration.default` or explicit walltime), preventing unbounded workloads from breaking resource-time sums.
+- **Deterministic bounded-walltime invariant**: Enforce via the `WalltimePolicy` validating webhook that any `WalltimePolicy` setting `inFlightLimit` also configures `duration.defaultSeconds`, preventing unbounded workloads from breaking resource-time sums.
 - **Safe rollout & observability**: Honor `enforcementMode: Audit | Enforce` and export live committed resource-time via `kueue_walltime_inflight_committed_resource_seconds`.
 
 ### Non-Goals
@@ -69,7 +69,7 @@ Splitting `inFlightLimit` into **KEP 1B** isolates all `pkg/scheduler` hot-path 
 As a cluster administrator, I want to cap each tenant `LocalQueue`'s total in-flight committed resource-time (`sum(requested_TRES * remaining_walltime)` across admitted workloads) to `2048 GPU-hours` (`GrpTRESRunMins`), so a single tenant can run either 64 GPUs for 32 hours or 256 GPUs for 8 hours—never locking up 256 GPUs for 48 hours and starving short turnaround jobs.
 
 #### Story 2: Scaling Per-Tenant In-Flight Caps via `targetSelector`
-As a platform operator managing 100+ tenant `LocalQueue`s labeled `tier: standard`, I want to attach a single `WalltimePolicy` with `targetSelector` and `inFlightLimit: {"nvidia.com/gpu": "2048h"}` that applies an independent `2048 GPU-hour` in-flight budget to each matched `LocalQueue`.
+As a platform operator managing 100+ tenant `LocalQueue`s labeled `tier: standard`, I want to attach a single `WalltimePolicy` with `targetSelector` and `inFlightLimit: [{name: nvidia.com/gpu, limitSeconds: 7372800}]` (`2048 GPU-hours`) that applies an independent `2048 GPU-hour` in-flight budget to each matched `LocalQueue`.
 
 ### Slurm Parity Mapping
 
@@ -89,8 +89,8 @@ As a platform operator managing 100+ tenant `LocalQueue`s labeled `tier: standar
 | Risk | Mitigation |
 | :--- | :--- |
 | **Time-dependent eligibility drift** (workloads become eligible purely as time passes, with no K8s API events) | Track the minimum time delta $\Delta t$ needed for the highest-priority `inFlightLimit`-blocked workload per scope to fit (`excess / total_running_TRES`) and schedule a bounded requeue timer (clamped to a configurable minimum interval, e.g. `30s`) alongside immediate re-evaluation on any `Workload` completion/eviction. |
-| **Scheduler hot-path overhead at 10k+ workloads** | Maintain incremental per-scope sums of `(requested_TRES, sum(requested_TRES * expiresAt))` in Kueue's in-memory cache so checking `Committed(r)` at time `now` is $O(1)$ per resource (`sum(TRES * expiresAt) - now * sum(TRES)` for active non-expired workloads). |
-| **Unbounded workloads breaking `inFlightLimit` math** | CRD validation rejects any `WalltimePolicy` with `inFlightLimit` unless `duration.default` (or explicit walltime enforcement) is also configured. |
+| **Scheduler hot-path overhead at 10k+ workloads** | Baseline evaluation scans active admitted workloads per scope using exact $\max(0, \text{expiresAt} - \text{now})$ arithmetic. For large-scale optimization, pair incremental per-scope sums of $(\sum \text{TRES},\ \sum \text{TRES} \times \text{expiresAt})$ with a per-scope expiration-ordered min-heap: purge all entries with $\text{expiresAt} \le \text{now}$ before evaluating $\sum(\text{TRES} \times \text{expiresAt}) - \text{now} \times \sum \text{TRES}$ so expired-but-not-yet-evicted workloads never inject negative terms, preserving exactness in amortized $O(1)$ time per check. |
+| **Unbounded workloads breaking `inFlightLimit` math** | The `WalltimePolicy` validating webhook rejects any `WalltimePolicy` with `inFlightLimit` unless `duration.defaultSeconds` is also configured, and `WorkloadWebhook` rejects `nil` `maximumExecutionTimeSeconds` under `Enforce` policies. |
 
 ## Design Details
 
@@ -104,20 +104,20 @@ sequenceDiagram
     participant T as Burn-Down Requeue Timer
 
     S->>S: Pick candidate Workload (AFS / Priority order)
-    S->>C: Evaluate spatial quota + O(1) inFlightLimit check
+    S->>C: Evaluate spatial quota + inFlightLimit check (purge expired)
     alt Exceeds inFlightLimit (Enforce)
         S->>S: Mark inadmissible (InFlightWalltimeLimitExceeded, no QuotaReserved)
         S->>T: Schedule wake-up at max(30s, excess / active_TRES)
         Note over S: Under BestEffortFIFO, shorter jobs behind it can admit immediately
     else Fits spatial quota AND inFlightLimit
         S->>C: Reserve QuotaReserved & Admit Workload
-        C->>C: Update cached per-scope in-flight accumulators
+        C->>C: Update per-scope in-flight accumulators & expiry min-heap
     end
 ```
 
 ### API Changes
 
-Extends `WalltimePolicySpec` from **KEP 1A** with one optional map:
+Extends `WalltimePolicySpec` from **KEP 1A** with one optional map-typed list (`[]ResourceTimeLimit`, honoring Kubernetes API Linter `nomaps`/`nodurations` rules):
 
 ```go
 type WalltimePolicySpec struct {
@@ -126,7 +126,7 @@ type WalltimePolicySpec struct {
 	// InFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
 	// currently Admitted workloads in each matched target scope (Slurm GrpTRESRunMins).
 	// Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.
-	// CRD validation requires Duration.DefaultSeconds (or explicit walltime enforcement) when set.
+	// The WalltimePolicy validating webhook requires Duration.DefaultSeconds when set.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -170,6 +170,9 @@ $$\text{Committed}(r) + \text{requested}(c, r) \times \text{remainingExecTime}(c
 
 *(Note: for a preempted workload being re-admitted, $\text{remainingExecTime}(c) = \text{maximumExecutionTimeSeconds}(c) - \text{accumulatedPastExecutionTimeSeconds}(c)$, so prior run time is not double-counted.)*
 
+**Handling expired-but-not-yet-evicted workloads (`expiresAt < now`) in cached accumulators:**
+Because $\max(0, \text{expiresAt} - \text{now})$ is non-linear, naively keeping an expired `Admitted` workload (whose eviction/cleanup is still in progress) inside a linear accumulator $\sum(\text{TRES} \times \text{expiresAt}) - \text{now} \times \sum \text{TRES}$ would inject a negative term and undercount committed resource-time. The baseline implementation evaluates $\max(0, \text{remainingExecTime}(w))$ directly per scope; when cached accumulators are enabled for scale, each scope pairs $(\sum \text{TRES},\ \sum \text{TRES} \times \text{expiresAt})$ with an expiration-ordered min-heap and purges all workloads with $\text{expiresAt} \le \text{now}$ prior to reading the sum, preserving exact equivalence to the $\max(0, \dots)$ formula in amortized $O(1)$ time per evaluation.
+
 ### Scheduler Integration, Burn-Down Timers & Interactions
 
 - **Pre-`QuotaReserved` check**: `inFlightLimit` runs alongside spatial quota checks in `pkg/scheduler` before `QuotaReserved` is granted. On failure under `enforcementMode: Enforce`, Kueue records `Condition QuotaReserved=False, Reason=InFlightWalltimeLimitExceeded` with exact numeric values (e.g., `In-flight nvidia.com/gpu 1980h + 96h exceeds 2048h limit; retrying when 28h clears`) and releases nothing because no spatial quota was pinned.
@@ -192,8 +195,8 @@ $$\text{Committed}(r) + \text{requested}(c, r) \times \text{remainingExecTime}(c
 
 #### Unit Tests
 - `inFlightLimit` arithmetic, including preempted/re-admitted workloads with non-zero `accumulatedPastExecutionTimeSeconds`, multi-PodSet workloads, and expired-but-terminating workloads (`max(0, ...)`).
-- $O(1)$ accumulator equivalence vs. brute-force sum across admit/evict/finish transitions.
-- CRD validation rejecting `inFlightLimit` without bounded walltime (`duration.default` / explicit walltime).
+- Amortized $O(1)$ min-heap-purged accumulator equivalence vs. direct $\max(0, \dots)$ sum across admit, expiry-before-eviction (`expiresAt < now`), evict, and finish transitions.
+- `WalltimePolicy` validating webhook rejecting `inFlightLimit` without `duration.defaultSeconds`.
 
 #### Integration Tests
 - Workload held with `InFlightWalltimeLimitExceeded` without pinning spatial `QuotaReserved`, verifying sibling `LocalQueue`s are admitted immediately and shorter jobs behind it admit under `BestEffortFIFO`.
