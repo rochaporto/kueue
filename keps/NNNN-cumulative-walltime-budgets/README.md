@@ -11,18 +11,18 @@
   - [User Stories](#user-stories)
     - [Story 1: Zero-DB Hard Cumulative Stop Paired with AFS](#story-1-zero-db-hard-cumulative-stop-paired-with-afs)
     - [Story 2: Exact Fixed-Window GPU-Hour Allocations via Pluggable Ledger](#story-2-exact-fixed-window-gpu-hour-allocations-via-pluggable-ledger)
-    - [Story 3: Immediate Rejection on Exhausted Budget (`DenyOnLimit`)](#story-3-immediate-rejection-on-exhausted-budget-denyonlimit)
+    - [Story 3: Immediate Rejection on Exhausted Budget (<code>DenyOnLimit</code>)](#story-3-immediate-rejection-on-exhausted-budget-denyonlimit)
   - [Slurm Parity Mapping](#slurm-parity-mapping)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
   - [Architecture &amp; AdmissionCheck Flow](#architecture--admissioncheck-flow)
   - [API Changes](#api-changes)
-    - [1. Additive `HardBudget` Extension on `WalltimePolicy`](#1-additive-hardbudget-extension-on-walltimepolicy)
-    - [2. `ClusterQueue` &amp; `AdmissionCheck` Wiring with AFS](#2-clusterqueue--admissioncheck-wiring-with-afs)
+    - [1. Additive <code>HardBudget</code> Extension on <code>WalltimePolicy</code>](#1-additive-hardbudget-extension-on-walltimepolicy)
+    - [2. <code>ClusterQueue</code> &amp; <code>AdmissionCheck</code> Wiring with AFS](#2-clusterqueue--admissioncheck-wiring-with-afs)
   - [Interaction with Admission Fair Sharing (AFS)](#interaction-with-admission-fair-sharing-afs)
   - [Ledger Mode: Reservations, Clock Semantics &amp; Reconciliation](#ledger-mode-reservations-clock-semantics--reconciliation)
-  - [Non-Blocking Queueing (`State: Retry`) &amp; Failure Policy](#non-blocking-queueing-state-retry--failure-policy)
+  - [Non-Blocking Queueing (<code>State: Retry</code>) &amp; Failure Policy](#non-blocking-queueing-state-retry--failure-policy)
   - [Security, RBAC Invariants &amp; Rollback](#security-rbac-invariants--rollback)
   - [Feature Gates](#feature-gates)
   - [Test Plan](#test-plan)
@@ -36,9 +36,9 @@
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
-  - [Alternative 1: Built-in Historical Accounting Database (`slurmdbd` Equivalent) in Kueue](#alternative-1-built-in-historical-accounting-database-slurmdbd-equivalent-in-kueue)
-  - [Alternative 2: Holding Over-Budget Workloads in `AdmissionCheck` `State: Pending`](#alternative-2-holding-over-budget-workloads-in-admissioncheck-state-pending)
-  - [Alternative 3: Purely Out-of-Tree Custom CRDs Without `WalltimePolicy` Integration](#alternative-3-purely-out-of-tree-custom-crds-without-walltimepolicy-integration)
+  - [Alternative 1: Built-in Historical Accounting Database (<code>slurmdbd</code> Equivalent) in Kueue](#alternative-1-built-in-historical-accounting-database-slurmdbd-equivalent-in-kueue)
+  - [Alternative 2: Holding Over-Budget Workloads in <code>AdmissionCheck</code> <code>State: Pending</code>](#alternative-2-holding-over-budget-workloads-in-admissioncheck-state-pending)
+  - [Alternative 3: Purely Out-of-Tree Custom CRDs Without <code>WalltimePolicy</code> Integration](#alternative-3-purely-out-of-tree-custom-crds-without-walltimepolicy-integration)
 <!-- /toc -->
 
 ## Summary
@@ -211,7 +211,7 @@ type LedgerHardBudget struct {
 #### 2. `ClusterQueue` & `AdmissionCheck` Wiring with AFS
 
 ```yaml
-apiVersion: config.kueue.x-k8s.io/v1beta1
+apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 admissionFairSharing:
   usageHalfLifeTime: "168h"
@@ -229,8 +229,9 @@ spec:
   namespaceSelector: {}
   admissionScope:
     admissionMode: UsageBasedAdmissionFairSharing
-  admissionChecks:
-    - walltime-budget-check
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: walltime-budget-check
   resourceGroups:
     - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
       flavors:
@@ -271,7 +272,7 @@ For `hardBudget.ledger`:
 - **Least-privilege controller**: `walltime-budget-controller` holds read access to `Workload`, `LocalQueue`, `ClusterQueue`, `Cohort`, `WorkloadPriorityClass`, and `WalltimePolicy`, and write access strictly to `Workload.status` (`admissionChecks`) and `WalltimePolicy.status`.
 - **Rollback & kill-switch**:
   1. *Per-policy*: Switch `enforcementMode` to `Audit` or remove `spec.hardBudget`.
-  2. *Cluster-wide*: Remove `walltime-budget-check` from `ClusterQueue.spec.admissionChecks` or disable the `CumulativeWalltimeBudgets` feature gate.
+  2. *Cluster-wide*: Remove `walltime-budget-check` from `ClusterQueue.spec.admissionChecksStrategy.admissionChecks` or disable the `CumulativeWalltimeBudgets` feature gate.
 
 ### Feature Gates
 
