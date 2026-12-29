@@ -17,7 +17,7 @@
 - [Design Details](#design-details)
   - [Architecture &amp; Admission Flow](#architecture--admission-flow)
   - [API Changes](#api-changes)
-    - [1. `WalltimePolicy` CRD](#1-walltimepolicy-crd)
+    - [1. <code>WalltimePolicy</code> CRD](#1-walltimepolicy-crd)
     - [2. Workload Expression &amp; CLI Diagnostics](#2-workload-expression--cli-diagnostics)
   - [Precedence and Validation Semantics](#precedence-and-validation-semantics)
   - [Pre-Expiry Warnings &amp; Observability](#pre-expiry-warnings--observability)
@@ -35,7 +35,7 @@
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
-  - [Alternative 1: Inline Fields on `ClusterQueue`, `LocalQueue`, `Cohort`, and `WorkloadPriorityClass`](#alternative-1-inline-fields-on-clusterqueue-localqueue-cohort-and-workloadpriorityclass)
+  - [Alternative 1: Inline Fields on <code>ClusterQueue</code>, <code>LocalQueue</code>, <code>Cohort</code>, and <code>WorkloadPriorityClass</code>](#alternative-1-inline-fields-on-clusterqueue-localqueue-cohort-and-workloadpriorityclass)
   - [Alternative 2: Relying on External Admission Policy Engines (Kyverno / OPA Gatekeeper)](#alternative-2-relying-on-external-admission-policy-engines-kyverno--opa-gatekeeper)
   - [Alternative 3: Standalone Non-Kueue Pod Controller for Interactive Sessions](#alternative-3-standalone-non-kueue-pod-controller-for-interactive-sessions)
 <!-- /toc -->
@@ -45,17 +45,17 @@
 This proposal extends Kueue's existing per-workload execution limit (`maximumExecutionTimeSeconds`) with hierarchical walltime policies and batch/interactive execution-time UX—with **zero changes to Kueue's core scheduling loop (`pkg/scheduler`)** and zero external database dependencies. Specifically, it introduces (with the corresponding Slurm concepts noted in parentheses for comparison):
 
 1. **Hierarchical execution duration policies** (`WalltimePolicy` CRD) across `Cohort` (global/account), `ClusterQueue` (Partition / accelerator tier), `LocalQueue` (Association/tenant), and `WorkloadPriorityClass` (QoS), including default walltimes (`DefaultTime`) with `AdmissionResponse` warnings, maximum walltimes (`MaxTime`/`MaxWall`), QoS overrides (`OverPartQOS`), validating `gracePeriod` ceilings (`OverTimeLimit`), strictly non-destructive `Audit` rollout mode, and per-job resource-time ceilings (`MaxTRESMinsPerJob`).
-2. **Unified batch & interactive UX on native Kueue constructs**: uniform walltime enforcement across Kueue-managed batch jobs (`Job`, `JobSet`, `PyTorchJob`, `RayJob`) and interactive sessions (plain `Pod`, Kubeflow `Notebook`, ContainerSSH) via Kueue's existing jobframework webhooks (+ `Workload` safety net)—adding human-readable duration input (`kueue.x-k8s.io/walltime`, e.g., `10h`, `3d`), static `Workload.status.expiresAt` visibility (zero etcd churn), and configurable pre-expiry warnings (`warningLeadTime`) via Kubernetes Events and Prometheus/Alertmanager.
+2. **Unified batch & interactive UX on native Kueue constructs**: uniform walltime enforcement across Kueue-managed batch jobs (`Job`, `JobSet`, `PyTorchJob`, `RayJob`) and interactive sessions (plain `Pod`, `StatefulSet`, ContainerSSH—with out-of-tree integrations such as Kubeflow `Notebook` covered via their underlying `Pod`/`StatefulSet` or `Workload`) via Kueue's existing jobframework webhooks (+ `Workload` safety net)—adding human-readable duration input (`kueue.x-k8s.io/walltime`, e.g., `10h`, `3d`), static `Workload.status.expiresAt` visibility (zero etcd churn), and configurable pre-expiry warnings (`warningLeadTime`) via Kubernetes Events and Prometheus/Alertmanager.
 
 ## Motivation
 
 Like spacetime in physics, cluster capacity is not purely spatial—it is a **resource–time continuum** (`resources × duration`). Knowing CPU, memory, and GPU quotas tells the scheduler *what fits right now*, whereas walltime defines the **trajectory of the cluster**: how long capacity remains committed and when gaps will open up for upcoming workloads. Scheduling without walltime is like managing a parking garage with no exit times—you can count occupied bays, but you cannot predict when space will clear or prevent a single long-running workload from monopolizing the garage for days.
 
-Organizations migrating batch AI/ML training, scientific computing, and interactive GPU sessions (e.g., Kubeflow Notebooks, ContainerSSH, plain Pods) from Slurm or custom in-house controllers to Kubernetes with Kueue rely on walltime limits as a primary capacity-management primitive. Today, Kueue provides:
+Organizations migrating batch AI/ML training, scientific computing, and interactive GPU sessions (e.g., plain `Pod`s, `StatefulSet`s, ContainerSSH, or notebooks backed by `StatefulSet`s/`Pod`s) from Slurm or custom in-house controllers to Kubernetes with Kueue rely on walltime limits as a primary capacity-management primitive. Today, Kueue provides:
 
 - **Spatial quotas** (`ClusterQueue` `nominalQuota`, `borrowingLimit`, `lendingLimit`): how many resources a tenant may hold *concurrently*.
 - **Per-workload execution caps** (`Workload.spec.maximumExecutionTimeSeconds` via `kueue.x-k8s.io/max-exec-time-seconds`, introduced in `kubernetes-sigs/kueue#3125` / `#3302`): cumulative `Admitted` runtime enforcement across preemption/eviction cycles, excluding queue wait time.
-- **Broad workload integrations**: native support for batch frameworks plus plain `Pod`s and Kubeflow `Notebook`s.
+- **Broad workload integrations**: native support for batch frameworks (`Job`, `JobSet`, Kubeflow `PyTorchJob`/`TFJob`/`JAXJob`/`XGBoostJob`/`PaddleJob`, `RayJob`) plus `StatefulSet`s and plain `Pod`s (with out-of-tree frameworks supported via the `Workload` API).
 
 However, three policy and UX gaps remain—echoed by upstream community requests such as [`kubernetes-sigs/kueue#7029`](https://github.com/kubernetes-sigs/kueue/issues/7029) (*"Provide a default timeout on a job"*), [`kubernetes-sigs/kueue#6587`](https://github.com/kubernetes-sigs/kueue/issues/6587) (*"Wall time limits for ClusterQueues"*), and scientific computing platforms like [CERN's Next Generation Triggers (NGT)](https://endusers.cncf.io/architectures/cern-scientific-computing/) that currently rely on custom Kyverno policies and external stop scripts. Closing these gaps also provides the bounded walltime foundation required by in-flight quotas (**KEP 1B**) and long-term time-windowed budgets ([`kubernetes-sigs/kueue#28`](https://github.com/kubernetes-sigs/kueue/issues/28) / **KEP 2**):
 
@@ -66,7 +66,7 @@ However, three policy and UX gaps remain—echoed by upstream community requests
 ### Goals
 
 - **Hierarchical walltime policies with safe rollout**: Allow administrators to declare `default`, `max`, `gracePeriod` (validating ceiling), `warningLeadTime`, `overridePartitionMax`, `maxPerJob`, and strictly non-destructive `enforcementMode` (`Audit` | `Enforce`) scoped via `targetRef` or `targetSelector` (`matchLabels`) to `Cohort`, `ClusterQueue`, `LocalQueue`, and `WorkloadPriorityClass` with deterministic precedence and `PolicyConflict` detection.
-- **Standardize on Kueue's native workload constructs**: Cover both batch workloads (`Job`, `JobSet`, `PyTorchJob`, `RayJob`) and interactive GPU sessions (plain `Pod`, Kubeflow `Notebook`, ContainerSSH) through Kueue's existing jobframework webhooks (with the `Workload` webhook as a safety net for out-of-tree frameworks) and default `LocalQueue`s.
+- **Standardize on Kueue's native workload constructs**: Cover both batch workloads (`Job`, `JobSet`, `PyTorchJob`, `RayJob`) and interactive GPU sessions (plain `Pod`, `StatefulSet`, ContainerSSH) through Kueue's existing jobframework webhooks—with the `Workload` webhook providing a safety net for out-of-tree frameworks (such as future or external Kubeflow `Notebook` integrations)—and default `LocalQueue`s.
 - **Ergonomic user experience & pre-expiry observability**: Add label `kueue.x-k8s.io/walltime` (`10h`, `3d`, `1h30m`) alongside `kueue.x-k8s.io/max-exec-time-seconds` (rejecting dual-label conflicts), return Kubernetes `AdmissionResponse` warnings when defaults are injected, persist static `expiresAt` in `Workload.status` (zero etcd write churn), and emit configurable lead-time warnings via Kubernetes Events and Prometheus (`kueue_workload_walltime_remaining_seconds`, delegating external notifications to Alertmanager).
 - **Zero scheduler hot-path impact**: Deliver full policy and UX value via webhooks and lightweight status/event reconciliation without modifying `pkg/scheduler`.
 
@@ -77,7 +77,7 @@ However, three policy and UX gaps remain—echoed by upstream community requests
 - **Runtime walltime extensions & admin cap overrides (post-v1 candidate)**: Allowing users to extend/shorten a running workload up to `originalStart + effectiveMax` or admins to grant per-workload exceptions beyond `duration.max` is noted as a possible post-v1 enhancement; v1 enforces post-admission immutability.
 - **Per-`ResourceFlavor` lifetime overrides inside a single multi-flavor `ClusterQueue` (post-v1 candidate)**: v1 relies on 1 `ClusterQueue`/`LocalQueue` per accelerator tier (e.g., B300 vs. T4) and a root `Cohort` for global defaults.
 - **`PodsReady` clock start (post-Alpha candidate)**: KEP 1A strictly reuses Kueue's existing `Admitted` clock for `maximumExecutionTimeSeconds`; configurable `clockStart: Admitted | PodsReady` (paired with `waitForPodsReady.timeout`) is deferred to a follow-up enhancement.
-- **Outbound HTTP webhook dispatchers in Kueue core & standalone non-Kueue pod controllers**: Kueue emits Kubernetes `Warning` Events and Prometheus gauges (Alertmanager handles external webhooks/Slack/email); interactive sessions standardize on Kueue's native Pod/Notebook integrations.
+- **Outbound HTTP webhook dispatchers in Kueue core & standalone non-Kueue pod controllers**: Kueue emits Kubernetes `Warning` Events and Prometheus gauges (Alertmanager handles external webhooks/Slack/email); interactive sessions standardize on Kueue's native `Pod`/`StatefulSet` integrations (or out-of-tree `Workload` integrations).
 
 ## Proposal
 
@@ -87,7 +87,7 @@ However, three policy and UX gaps remain—echoed by upstream community requests
 As a cluster administrator managing accelerator `ClusterQueue`s (`h100-training`, `t4-interactive`) under a root `Cohort`, I want to roll out walltime policies in non-destructive `Audit` mode first, default omitted walltimes to `4h` (with an admission warning to the user), cap standard workloads at `48h` and `384 GPU-hours` per job, validate `terminationGracePeriodSeconds <= 5m`, and allow `qos-high-priority` (`WorkloadPriorityClass`) to override the partition cap up to `72h` (Slurm `OverPartQOS`).
 
 #### Story 2: Researcher Running Batch Jobs and Interactive GPU Sessions
-As an ML researcher or scientific computing user submitting a `JobSet`, `Job`, plain `Pod`, or Kubeflow `Notebook` to a Kueue `LocalQueue`, I want to declare my expected walltime in hours or days (`12h`, `3d`) without touching admin CRDs, see a clear warning if a default applies, inspect `expiresAt` and `remaining` with `kubectl`, receive a pre-expiry warning (Kubernetes Event / Alertmanager) before eviction, and checkpoint or save my work cleanly during `terminationGracePeriodSeconds`.
+As an ML researcher or scientific computing user submitting a `JobSet`, `Job`, `PyTorchJob`, `RayJob`, `StatefulSet`, or plain `Pod` to a Kueue `LocalQueue`, I want to declare my expected walltime in hours or days (`12h`, `3d`) without touching admin CRDs, see a clear warning if a default applies, inspect `expiresAt` and `remaining` with `kubectl`, receive a pre-expiry warning (Kubernetes Event / Alertmanager) before eviction, and checkpoint or save my work cleanly during `terminationGracePeriodSeconds`.
 
 ### Slurm Parity Mapping
 
@@ -119,7 +119,7 @@ As an ML researcher or scientific computing user submitting a `JobSet`, `Job`, p
 ```mermaid
 flowchart LR
     subgraph Clients["Users & Admins"]
-        user["User (Batch / Notebook / Pod)"]
+        user["User (JobSet / Job / Pod)"]
         admin["Cluster Admin"]
     end
 
@@ -153,7 +153,7 @@ sequenceDiagram
     participant K as Kueue Core (Unchanged)
     participant T as Pre-Expiry & Exec Timer
 
-    U->>W: Submit JobSet / Notebook / Pod (walltime: 12h)
+    U->>W: Submit JobSet / Job / Pod (walltime: 12h)
     W->>W: Resolve policies, check PolicyConflict, translate h/d
     alt Exceeds MaxWall / MaxTRESMinsPerJob / gracePeriod (Enforce)
         W-->>U: 403 Denied (governing policy error)
@@ -342,7 +342,7 @@ spec:
 
 #### 2. Workload Expression & CLI Diagnostics
 
-Users express walltime on any Kueue-integrated workload (`Job`, `JobSet`, `PyTorchJob`, `RayJob`, plain `Pod`, Kubeflow `Notebook`) using either human-readable durations (`10h`, `3d`, `1h30m`) or Kueue's native integer-seconds label:
+Users express walltime on any Kueue-integrated workload (`Job`, `JobSet`, `PyTorchJob`, `RayJob`, `StatefulSet`, plain `Pod`—or out-of-tree workloads via `Workload`) using either human-readable durations (`10h`, `3d`, `1h30m`) or Kueue's native integer-seconds label:
 
 ```yaml
 apiVersion: jobset.x-k8s.io/v1alpha2
@@ -372,25 +372,25 @@ spec:
 **Actionable CLI feedback:**
 - **Default applied (`AdmissionResponse.Warnings`):** `Warning: no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h).`
 - **Audit mode (`AdmissionResponse.Warnings`):** `Warning: [Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode.`
-- **Static rejection (`kubectl apply`):** `admission webhook "walltime.kueue.x-k8s.io" denied request: requested 72h exceeds effective max 48h (LocalQueue policy standard-tenant-queues; use a QoS with overridePartitionMax=true or shorten walltime).`
+- **Static rejection (`kubectl apply`):** `admission webhook "walltime.kueue.x-k8s.io" denied request: requested 72h exceeds effective max 48h (LocalQueue policy standard-tenant-queues; use a QoS with overridePartitionMax=Allow or shorten walltime).`
 
 ### Precedence and Validation Semantics
 
-Static defaulting and validation run synchronously in **Kueue's existing jobframework webhooks** (`Job`, `JobSet`, `PyTorchJob`, `RayJob`, `Pod`, `Notebook`, etc.) so users receive immediate `kubectl apply` rejections and `AdmissionResponse.Warnings`, with the **`Workload` webhook** acting as a safety net for out-of-tree integrations:
+Static defaulting and validation run synchronously in **Kueue's existing jobframework webhooks** (`Job`, `JobSet`, `PyTorchJob`, `RayJob`, `StatefulSet`, `Pod`, etc.) so users receive immediate `kubectl apply` rejections and `AdmissionResponse.Warnings`, with the **`Workload` webhook** acting as a safety net for out-of-tree integrations (such as Kubeflow `Notebook` controllers creating `Workload`s directly):
 
 1. **Policy Conflict Detection**: For each tier (`Cohort`, `ClusterQueue`, `LocalQueue`, `WorkloadPriorityClass`), if two policies (`targetRef` or `targetSelector`) match the same target object, the controller sets a `PolicyConflict` status condition and fails closed (or emits an `Audit` warning) rather than silently merging.
 2. **Translation & Defaulting (`DefaultTime`)**:
    - If `kueue.x-k8s.io/walltime` (supporting `m`, `h`, `d` suffixes, e.g., `12h`, `3d`, `1h30m`) is present, parse and translate it into `Workload.spec.maximumExecutionTimeSeconds`. If **both** `kueue.x-k8s.io/walltime` and `kueue.x-k8s.io/max-exec-time-seconds` are set on the same object, reject immediately to prevent ambiguity.
-   - If unset and `enforcementMode: Enforce`, inject the most specific `duration.default` in order: `WorkloadPriorityClass` → `LocalQueue` → `ClusterQueue` → `Cohort` (child → root), and attach a Kubernetes `AdmissionResponse` warning naming the governing policy.
+   - If unset and `enforcementMode: Enforce`, inject the most specific `duration.defaultSeconds` in order: `WorkloadPriorityClass` → `LocalQueue` → `ClusterQueue` → `Cohort` (child → root), and attach a Kubernetes `AdmissionResponse` warning naming the governing policy.
    - Under `enforcementMode: Audit`, **never** mutate `maximumExecutionTimeSeconds` or reject—emit metrics and an `[Audit]` `AdmissionResponse` warning only.
 3. **Effective Max Duration (`MaxTime` / `MaxWall`) & `gracePeriod` Ceiling**:
    - Standard resolution:
      $$\text{EffectiveMax} = \min(\text{ClusterQueue.max},\ \text{Cohort.max},\ \text{LocalQueue.max},\ \text{QoS.max})$$
-   - If the `WorkloadPriorityClass` policy sets `overridePartitionMax: true` (Slurm `OverPartQOS`), `ClusterQueue.max` is excluded from the `min(...)` calculation (tighter `LocalQueue` or `QoS` limits still apply).
-   - Reject at admission if requested duration exceeds `EffectiveMax` or if any PodTemplate's `terminationGracePeriodSeconds` exceeds `duration.gracePeriod` (validating ceiling only; never mutates user PodSpecs).
+   - If the `WorkloadPriorityClass` policy sets `overridePartitionMax: Allow` (Slurm `OverPartQOS`), `ClusterQueue.max` is excluded from the `min(...)` calculation (tighter `LocalQueue` or `QoS` limits still apply).
+   - Reject at admission if requested duration exceeds `EffectiveMax` or if any PodTemplate's `terminationGracePeriodSeconds` exceeds `duration.gracePeriodSeconds` (validating ceiling only; never mutates user PodSpecs).
 4. **Per-Job Resource-Time (`MaxTRESMinsPerJob`)**:
    - For each resource $r$ in `maxPerJob`, compute $\text{requested}(r) \times \text{maximumExecutionTimeSeconds}$ across all `PodSets` of the `Workload`. Reject immediately if it exceeds the effective `maxPerJob[r]`.
-   - CRD validation requires `duration.default` (or explicit walltime enforcement) whenever `maxPerJob` is configured.
+   - The `WalltimePolicy` validating webhook requires `duration.defaultSeconds` whenever `maxPerJob` is configured (complementing the CRD CEL rule that enforces mutual exclusivity between `targetRef` and `targetSelector`).
 5. **Post-Admission Immutability (v1)**:
    - Validating webhook blocks post-admission increases to `maximumExecutionTimeSeconds` and unauthorized label removal. *(Post-v1 candidate: bounded runtime extension up to `originalStart + effectiveMax` and RBAC-gated admin cap overrides.)*
 
@@ -400,12 +400,12 @@ Static defaulting and validation run synchronously in **Kueue's existing jobfram
 - **Prometheus metrics**:
   - `kueue_workload_walltime_remaining_seconds{namespace, localqueue, clusterqueue, workload}` — powers Alertmanager pre-expiry rules (routing to Slack, email, PagerDuty, or external webhooks) and dashboards.
   - `kueue_walltime_policy_decisions_total{policy, mode, action, reason}` — tracks `Audit` vs. `Enforce` defaults, rejections, and `PolicyConflict` events.
-- **Pre-expiry notifications (`warningLeadTime`)**: When `remainingExecTime <= warningLeadTime`, Kueue emits a `Warning` Kubernetes Event (`WalltimeExpiringSoon`) on both the `Workload` and its owner object (e.g., `JobSet`, `Notebook`, `Pod`). External HTTP webhook delivery is intentionally delegated to Alertmanager.
+- **Pre-expiry notifications (`warningLeadTime`)**: When `remainingExecTime <= warningLeadTime`, Kueue emits a `Warning` Kubernetes Event (`WalltimeExpiringSoon`) on both the `Workload` and its owner object (e.g., `JobSet`, `Job`, `StatefulSet`, `Pod`). External HTTP webhook delivery is intentionally delegated to Alertmanager.
 
 ### Security, RBAC Invariants & Rollback
 
 - **Cluster-scoped policy authority**: Only `cluster-admin` or a dedicated `kueue-walltime-policy-admin` ClusterRole may mutate `WalltimePolicy`. Namespace users receive read-only (`get`, `list`, `watch`) access and cannot forge `overridePartitionMax`.
-- **Workload immutability guard**: Validating webhook rejects direct user writes to `Workload.spec.maximumExecutionTimeSeconds`; only Kueue and the mutating webhook may set it.
+- **Workload webhook enforcement & immutability guard**: `WorkloadWebhook` serves as the fail-closed safety net for direct or out-of-tree `Workload` creations—defaulting omitted `spec.maximumExecutionTimeSeconds` under `Enforce` policies (with `AdmissionResponse` warnings), rejecting `nil` `maximumExecutionTimeSeconds` whenever an `Enforce` policy requires bounded walltime (`duration.defaultSeconds`, `maxPerJob`, or `inFlightLimit`), validating static ceilings (`maxSeconds`, `gracePeriodSeconds`, `maxPerJob`), and blocking post-admission increases or removal via `ValidateUpdate`.
 - **Rollback & kill-switch**:
   1. *Per-policy bypass*: Flip `WalltimePolicy.spec.enforcementMode` from `Enforce` to `Audit`.
   2. *Cluster-wide kill switch*: Disable the `WalltimePolicy` feature gate; running workloads continue undisturbed under existing `maximumExecutionTimeSeconds`.
@@ -418,7 +418,7 @@ Static defaulting and validation run synchronously in **Kueue's existing jobfram
 
 To keep upstream code reviews small and fast, implementation is split into three incremental PRs behind the `WalltimePolicy` feature gate:
 
-1. **PR 1 — API & Policy Controller:** `WalltimePolicy` CRD (`targetRef` / `targetSelector`), CEL/CRD validation (including requiring `duration.default` when `maxPerJob` is set), and `PolicyConflict` status reconciliation.
+1. **PR 1 — API & Policy Controller:** `WalltimePolicy` CRD (`targetRef` / `targetSelector`), CRD CEL validation (`targetRef` vs. `targetSelector` exclusivity) plus `WalltimePolicy` validating webhook rules (including requiring `duration.defaultSeconds` when `maxPerJob` is set), and `PolicyConflict` status reconciliation.
 2. **PR 2 — Webhooks & Duration Translation:** Jobframework + `Workload` webhook integration for `kueue.x-k8s.io/walltime` parsing, dual-label conflict rejection, `DefaultTime` + `AdmissionResponse.Warnings`, `MaxWall` / `OverPartQOS`, validating `gracePeriod` ceiling, `MaxTRESMinsPerJob`, and strictly non-destructive `Audit` mode.
 3. **PR 3 — Observability & Pre-Expiry:** Static `Workload.status.expiresAt`, `WalltimeExpiringSoon` Kubernetes Event emission at `warningLeadTime`, and Prometheus metrics (`kueue_workload_walltime_remaining_seconds`, `kueue_walltime_policy_decisions_total`).
 
@@ -427,7 +427,7 @@ To keep upstream code reviews small and fast, implementation is split into three
 #### Unit Tests
 - Precedence resolution across `Cohort`, `ClusterQueue`, `LocalQueue`, and `WorkloadPriorityClass` (with and without `overridePartitionMax`), plus `PolicyConflict` overlap detection.
 - Human-readable duration parsing (`10h`, `3d`, `1h30m`), dual-label rejection (`walltime` + `max-exec-time-seconds`), strictly non-destructive `Audit` behavior, and validating `gracePeriod` ceiling.
-- `maxPerJob` calculation across multi-PodSet workloads (`JobSet`, `PyTorchJob`, `RayJob`) and interactive workloads (plain `Pod`, Kubeflow `Notebook`).
+- `maxPerJob` calculation across multi-PodSet workloads (`JobSet`, `PyTorchJob`, `RayJob`) and interactive workloads (plain `Pod`, `StatefulSet`).
 
 #### Integration Tests
 - Jobframework webhook defaulting (`DefaultTime`) returning `AdmissionResponse.Warnings`, static rejection (`MaxWall`, `MaxTRESMinsPerJob`, `gracePeriod`), and `Workload` webhook safety net for out-of-tree frameworks.
@@ -435,7 +435,7 @@ To keep upstream code reviews small and fast, implementation is split into three
 - Static `Workload.status.expiresAt` update on admission, `WalltimeExpiringSoon` Event emission, and `kueue_workload_walltime_remaining_seconds` metric accuracy at `warningLeadTime`.
 
 #### E2E Tests
-- Multi-tenant cluster mixing `JobSet` and plain `Pod`/Notebook workloads across `LocalQueue`s, verifying `Audit` → `Enforce` rollout, `OverPartQOS`, pre-expiry warnings, and eviction at `maximumExecutionTimeSeconds`.
+- Multi-tenant cluster mixing `JobSet` and plain `Pod`/`StatefulSet` workloads across `LocalQueue`s, verifying `Audit` → `Enforce` rollout, `OverPartQOS`, pre-expiry warnings, and eviction at `maximumExecutionTimeSeconds`.
 
 ### Graduation Criteria
 
@@ -476,6 +476,6 @@ Leave walltime defaulting and ceilings to external Kubernetes admission policy e
 - **Cons**: Forces every HPC/AI operator to re-implement Kueue hierarchy resolution (`LocalQueue` → `ClusterQueue` → `Cohort` → `WorkloadPriorityClass` + `OverPartQOS`) and multi-PodSet `MaxTRESMinsPerJob` math outside Kueue, with no `Workload.status.expiresAt` or pre-expiry integration.
 
 ### Alternative 3: Standalone Non-Kueue Pod Controller for Interactive Sessions
-Build a separate namespace-labeled controller to enforce walltime on plain Pods and Kubeflow Notebooks outside Kueue.
+Build a separate namespace-labeled controller to enforce walltime on interactive `Pod`s and notebook `StatefulSet`s outside Kueue.
 - **Pros**: Works on clusters not running Kueue for interactive sessions.
-- **Cons**: Duplicates queueing, eviction, clock semantics, and policy resolution outside Kueue. Standardizing on Kueue's native Pod and Notebook integrations keeps one unified enforcement path.
+- **Cons**: Duplicates queueing, eviction, clock semantics, and policy resolution outside Kueue. Standardizing on Kueue's native `Pod` and `StatefulSet` integrations (plus the `Workload` webhook for out-of-tree controllers) keeps one unified enforcement path.
