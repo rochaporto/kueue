@@ -22,6 +22,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -79,6 +80,12 @@ func (w *WorkloadWebhook) Default(ctx context.Context, wl *kueue.Workload) error
 	if !workload.MinCountsUsable(wl) {
 		for i := range wl.Spec.PodSets {
 			wl.Spec.PodSets[i].MinCount = nil
+		}
+	}
+
+	if features.Enabled(features.WalltimePolicy) && w.client != nil && wl.Spec.MaximumExecutionTimeSeconds == nil {
+		if err := applyDefaultWorkloadWalltime(ctx, w.client, wl); err != nil {
+			return err
 		}
 	}
 
@@ -538,10 +545,12 @@ func validateMaxExecutionTimeUpdate(newObj, oldObj *kueue.Workload, path *field.
 	return nil
 }
 
-func validateWorkloadWalltimePolicies(ctx context.Context, c client.Reader, wl *kueue.Workload) (admission.Warnings, field.ErrorList, error) {
+const workloadWalltimeDefaultedByAnnotation = "kueue.x-k8s.io/walltime-defaulted-by"
+
+func resolveEffectiveWorkloadWalltimePolicy(ctx context.Context, c client.Reader, wl *kueue.Workload) (*walltime.EffectivePolicy, error) {
 	policies, err := walltime.ListPoliciesFromClient(ctx, c)
 	if err != nil || len(policies) == 0 {
-		return nil, nil, err
+		return nil, err
 	}
 	priorityClassName := ""
 	if wl.Spec.PriorityClassRef != nil && wl.Spec.PriorityClassRef.Kind == kueue.WorkloadPriorityClassKind {
@@ -549,14 +558,101 @@ func validateWorkloadWalltimePolicies(ctx context.Context, c client.Reader, wl *
 	}
 	hierarchy, err := walltime.BuildHierarchyFromClient(ctx, c, wl.Namespace, wl.Spec.QueueName, priorityClassName)
 	if err != nil {
+		return nil, err
+	}
+	return walltime.ResolveEffectivePolicy(policies, hierarchy), nil
+}
+
+func applyDefaultWorkloadWalltime(ctx context.Context, c client.Reader, wl *kueue.Workload) error {
+	eff, err := resolveEffectiveWorkloadWalltimePolicy(ctx, c, wl)
+	if err != nil || eff == nil || eff.Default == nil {
+		return err
+	}
+	for _, conflict := range eff.Conflicts {
+		if conflict.Enforced {
+			return nil
+		}
+	}
+	secs := int32(eff.Default.Duration / time.Second)
+	if secs <= 0 {
+		return nil
+	}
+	wl.Spec.MaximumExecutionTimeSeconds = ptr.To(secs)
+	if wl.Annotations == nil {
+		wl.Annotations = make(map[string]string, 1)
+	}
+	wl.Annotations[workloadWalltimeDefaultedByAnnotation] = fmt.Sprintf("%s policy %s", eff.Default.Source.TargetKind, eff.Default.Source.PolicyName)
+	metrics.ReportWalltimePolicyDecision(eff.Default.Source.PolicyName, string(kueue.EnforcementModeEnforce), "default", "DefaultApplied")
+	return nil
+}
+
+func hasEnforcedBoundedWalltimeRequirement(eff *walltime.EffectivePolicy) (bool, string) {
+	if eff == nil {
+		return false, ""
+	}
+	if eff.Default != nil {
+		return true, eff.Default.Source.PolicyName
+	}
+	if len(eff.MaxPerJob) > 0 {
+		resNames := make([]string, 0, len(eff.MaxPerJob))
+		for r := range eff.MaxPerJob {
+			resNames = append(resNames, string(r))
+		}
+		slices.Sort(resNames)
+		return true, eff.MaxPerJob[corev1.ResourceName(resNames[0])].Source.PolicyName
+	}
+	for _, sl := range eff.InFlightLimits {
+		if sl.Mode == kueue.EnforcementModeEnforce {
+			return true, sl.PolicyName
+		}
+	}
+	return false, ""
+}
+
+func validateWorkloadWalltimePolicies(ctx context.Context, c client.Reader, wl *kueue.Workload) (admission.Warnings, field.ErrorList, error) {
+	eff, err := resolveEffectiveWorkloadWalltimePolicy(ctx, c, wl)
+	if err != nil || eff == nil {
 		return nil, nil, err
 	}
-	eff := walltime.ResolveEffectivePolicy(policies, hierarchy)
-	valRes := walltime.ValidateStaticLimits(eff, wl.Spec.MaximumExecutionTimeSeconds, wl.Spec.PodSets, field.NewPath("spec", "maximumExecutionTimeSeconds"))
+	maxExecPath := field.NewPath("spec", "maximumExecutionTimeSeconds")
+	valRes := walltime.ValidateStaticLimits(eff, wl.Spec.MaximumExecutionTimeSeconds, wl.Spec.PodSets, maxExecPath)
+	warnings := admission.Warnings(valRes.Warnings)
+	allErrs := valRes.Errors
+
+	if defaultedBy := wl.Annotations[workloadWalltimeDefaultedByAnnotation]; defaultedBy != "" && wl.Spec.MaximumExecutionTimeSeconds != nil {
+		dur := time.Duration(*wl.Spec.MaximumExecutionTimeSeconds) * time.Second
+		if eff.Max != nil {
+			warnings = append(warnings, fmt.Sprintf(
+				"no walltime specified; applied default %s (%ds) from %s (max: %s).",
+				walltime.FormatDuration(dur), *wl.Spec.MaximumExecutionTimeSeconds, defaultedBy, walltime.FormatDuration(eff.Max.Duration),
+			))
+		} else {
+			warnings = append(warnings, fmt.Sprintf(
+				"no walltime specified; applied default %s (%ds) from %s.",
+				walltime.FormatDuration(dur), *wl.Spec.MaximumExecutionTimeSeconds, defaultedBy,
+			))
+		}
+	}
+
+	if wl.Spec.MaximumExecutionTimeSeconds == nil {
+		if required, policyName := hasEnforcedBoundedWalltimeRequirement(eff); required {
+			allErrs = append(allErrs, field.Required(
+				maxExecPath,
+				fmt.Sprintf("maximumExecutionTimeSeconds is required by enforced WalltimePolicy %s", policyName),
+			))
+			valRes.Decisions = append(valRes.Decisions, walltime.DecisionRecord{
+				Policy: policyName,
+				Mode:   kueue.EnforcementModeEnforce,
+				Action: "reject",
+				Reason: "MissingWalltime",
+			})
+		}
+	}
+
 	for _, d := range valRes.Decisions {
 		metrics.ReportWalltimePolicyDecision(d.Policy, string(d.Mode), d.Action, d.Reason)
 	}
-	return admission.Warnings(valRes.Warnings), valRes.Errors, nil
+	return warnings, allErrs, nil
 }
 
 // validateAdmissionUpdate validates that admission can be set or unset, but the
