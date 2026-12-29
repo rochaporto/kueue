@@ -253,6 +253,24 @@ If the ClusterQueue has a weight of zero, this will return 9223372036854775807,
 the maximum possible share value.`,
 		}, []string{"cluster_queue"},
 	)
+
+	// Metrics tied to walltime policies.
+
+	WorkloadWalltimeRemainingSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "workload_walltime_remaining_seconds",
+			Help:      "The remaining walltime execution duration in seconds for an admitted workload, per 'namespace', 'localqueue', 'clusterqueue', and 'workload'",
+		}, []string{"namespace", "localqueue", "clusterqueue", "workload"},
+	)
+
+	WalltimePolicyDecisionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "walltime_policy_decisions_total",
+			Help:      "The total number of walltime policy decisions tracking Audit and Enforce defaults, rejections, and PolicyConflict events, per 'policy', 'mode', 'action', and 'reason'",
+		}, []string{"policy", "mode", "action", "reason"},
+	)
 )
 
 func generateExponentialBuckets(count int) []float64 {
@@ -303,6 +321,7 @@ func ClearClusterQueueMetrics(cqName string) {
 	admissionChecksWaitTime.DeleteLabelValues(cqName)
 	EvictedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
+	WorkloadWalltimeRemainingSeconds.DeletePartialMatch(prometheus.Labels{"clusterqueue": cqName})
 }
 
 func ReportClusterQueueStatus(cqName string, cqStatus ClusterQueueStatus) {
@@ -399,6 +418,27 @@ func ClearClusterQueueResourceReservations(cqName, flavor, resource string) {
 	ClusterQueueResourceReservations.DeletePartialMatch(lbls)
 }
 
+func ReportWorkloadWalltimeRemaining(namespace, localQueue, clusterQueue, workload string, remaining time.Duration) {
+	WorkloadWalltimeRemainingSeconds.WithLabelValues(namespace, localQueue, clusterQueue, workload).Set(remaining.Seconds())
+}
+
+func ClearWorkloadWalltimeRemaining(namespace, workload string) {
+	WorkloadWalltimeRemainingSeconds.DeletePartialMatch(prometheus.Labels{
+		"namespace": namespace,
+		"workload":  workload,
+	})
+}
+
+func ReportWalltimePolicyDecision(policy, mode, action, reason string) {
+	WalltimePolicyDecisionsTotal.WithLabelValues(policy, mode, action, reason).Inc()
+}
+
+func ClearWalltimePolicyMetrics(policyName string) {
+	WalltimePolicyDecisionsTotal.DeletePartialMatch(prometheus.Labels{
+		"policy": policyName,
+	})
+}
+
 func Register() {
 	metrics.Registry.MustRegister(
 		AdmissionAttemptsTotal,
@@ -421,5 +461,7 @@ func Register() {
 		ClusterQueueResourceBorrowingLimit,
 		ClusterQueueResourceLendingLimit,
 		ClusterQueueWeightedShare,
+		WorkloadWalltimeRemainingSeconds,
+		WalltimePolicyDecisionsTotal,
 	)
 }
