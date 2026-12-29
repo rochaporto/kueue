@@ -146,6 +146,13 @@ const (
 	//
 	// Workloads keeps allocated quota and preserves QuotaReserved=True when ProvisioningRequest fails
 	KeepQuotaForProvReqRetry featuregate.Feature = "KeepQuotaForProvReqRetry"
+
+	// owner: @ricrocha
+	// alpha: v0.10
+	//
+	// Enables WalltimePolicy CRD, hierarchical walltime defaults and ceilings,
+	// human-readable walltime duration labels, and pre-expiry observability.
+	WalltimePolicy featuregate.Feature = "WalltimePolicy"
 )
 
 func init() {
@@ -175,6 +182,7 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	ExposeFlavorsInLocalQueue:           {Default: true, PreRelease: featuregate.Beta},
 	AdmissionCheckValidationRules:       {Default: false, PreRelease: featuregate.Deprecated},
 	KeepQuotaForProvReqRetry:            {Default: false, PreRelease: featuregate.Deprecated},
+	WalltimePolicy:                      {Default: false, PreRelease: featuregate.Alpha},
 }
 
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {

@@ -320,6 +320,12 @@ type WorkloadStatus struct {
 	//
 	// +optional
 	AccumulatedPastExexcutionTimeSeconds *int32 `json:"accumulatedPastExexcutionTimeSeconds,omitempty"`
+
+	// expiresAt holds the static RFC3339 timestamp at which an admitted workload's
+	// maximumExecutionTimeSeconds will elapse, computed once per Admitted transition.
+	//
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 type RequeueState struct {
