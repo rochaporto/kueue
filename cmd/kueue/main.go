@@ -254,7 +254,7 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, cCache *cache.Cache
 
 	walltimeResolver, coreOpts, webhookOpts := newWalltimeWiring(mgr)
 
-	if failedCtrl, err := core.SetupControllers(mgr, queues, cCache, cfg, coreOpts...); err != nil {
+	if failedCtrl, err := core.SetupControllersWithOptions(mgr, queues, cCache, cfg, coreOpts...); err != nil {
 		setupLog.Error(err, "Unable to create controller", "controller", failedCtrl)
 		os.Exit(1)
 	}
