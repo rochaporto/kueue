@@ -86,6 +86,24 @@ func setupSingleCQBurnDown(t *testing.T, wlName string, opts ...Option) (*Manage
 	return mgr, fakeClock, wl
 }
 
+func setupTwoCQBurnDown(t *testing.T) (*Manager, *testingclock.FakeClock) {
+	t.Helper()
+	fakeClock := testingclock.NewFakeClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+	cq1 := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+	cq2 := utiltesting.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+	lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+	lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq2").Obj()
+	wl1 := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
+	wl2 := utiltesting.MakeWorkload("wl2", defaultNamespace).Queue("lq2").Obj()
+	mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+		[]*kueue.ClusterQueue{cq1, cq2},
+		[]*kueue.LocalQueue{lq1, lq2},
+		[]*kueue.Workload{wl1, wl2},
+	)
+	markInadmissible(t, mgr, wl1, wl2)
+	return mgr, fakeClock
+}
+
 func setupBurnDownTestManager(
 	t *testing.T,
 	fakeClock *testingclock.FakeClock,
@@ -508,22 +526,7 @@ func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 	})
 
 	t.Run("multiple independent scopes fire sequentially at their own deadlines", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq1 := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		cq2 := utiltesting.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq2").Obj()
-		wl1 := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-		wl2 := utiltesting.MakeWorkload("wl2", defaultNamespace).Queue("lq2").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
-			[]*kueue.ClusterQueue{cq1, cq2},
-			[]*kueue.LocalQueue{lq1, lq2},
-			[]*kueue.Workload{wl1, wl2},
-		)
-		markInadmissible(t, mgr, wl1, wl2)
+		mgr, fakeClock := setupTwoCQBurnDown(t)
 
 		mgr.ScheduleInFlightBurnDown("scope:a", "cq1", 45*time.Second)
 		mgr.ScheduleInFlightBurnDown("scope:b", "cq2", 90*time.Second)
@@ -559,22 +562,7 @@ func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 	})
 
 	t.Run("shared scope aggregates multiple ClusterQueues and wakes all together", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq1 := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		cq2 := utiltesting.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq2").Obj()
-		wl1 := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-		wl2 := utiltesting.MakeWorkload("wl2", defaultNamespace).Queue("lq2").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
-			[]*kueue.ClusterQueue{cq1, cq2},
-			[]*kueue.LocalQueue{lq1, lq2},
-			[]*kueue.Workload{wl1, wl2},
-		)
-		markInadmissible(t, mgr, wl1, wl2)
+		mgr, fakeClock := setupTwoCQBurnDown(t)
 
 		mgr.ScheduleInFlightBurnDown("wpc:shared", "cq1", 90*time.Second)
 		mgr.ScheduleInFlightBurnDown("wpc:shared", "cq2", 45*time.Second)
@@ -614,22 +602,7 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 	})
 
 	t.Run("CancelInFlightBurnDownForClusterQueue removes only cancelled CQ from shared scope", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq1 := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		cq2 := utiltesting.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq2").Obj()
-		wl1 := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-		wl2 := utiltesting.MakeWorkload("wl2", defaultNamespace).Queue("lq2").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
-			[]*kueue.ClusterQueue{cq1, cq2},
-			[]*kueue.LocalQueue{lq1, lq2},
-			[]*kueue.Workload{wl1, wl2},
-		)
-		markInadmissible(t, mgr, wl1, wl2)
+		mgr, fakeClock := setupTwoCQBurnDown(t)
 
 		mgr.ScheduleInFlightBurnDown("wpc:shared", "cq1", 60*time.Second)
 		mgr.ScheduleInFlightBurnDown("wpc:shared", "cq2", 60*time.Second)
@@ -812,19 +785,7 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-				fakeClock := testingclock.NewFakeClock(base)
-
-				cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-				lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-				blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
-
-				mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
-					[]*kueue.ClusterQueue{cq},
-					[]*kueue.LocalQueue{lq},
-					[]*kueue.Workload{blockedWl},
-				)
-				markInadmissible(t, mgr, blockedWl)
+				mgr, fakeClock, _ := setupSingleCQBurnDown(t, "blocked-wl")
 				mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 90*time.Second)
 
 				mgr.QueueAssociatedInadmissibleWorkloadsAfter(context.Background(), tc.makeWL(), nil)
@@ -977,15 +938,8 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 	})
 
 	t.Run("DeleteLocalQueue removing last inadmissible workload cancels orphaned timer", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		mgr, fakeClock, _ := setupSingleCQBurnDown(t, "blocked-wl")
 		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{blockedWl})
-		markInadmissible(t, mgr, blockedWl)
 		mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
 
 		mgr.DeleteLocalQueue(lq)
@@ -1184,5 +1138,54 @@ func TestInFlightBurnDown_ConcurrentStressRace(t *testing.T) {
 	}
 	if mgr.burnDown.isRunning() {
 		t.Fatalf("leaked worker goroutine after stress teardown")
+	}
+}
+
+func TestQueueAssociatedInadmissibleWorkloadsAfter_DoesNotWipeRearmedTimer(t *testing.T) {
+	mgr, fakeClock, _ := setupSingleCQBurnDown(t, "blocked-wl")
+	ctx := context.Background()
+	finishedWl := utiltesting.MakeWorkload("done-wl", defaultNamespace).
+		Queue("lq1").
+		ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
+		Finished().
+		Obj()
+
+	for i := range 25 {
+		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 90*time.Second)
+
+		headCtx, headCancel := context.WithCancel(ctx)
+		rearmed := make(chan struct{}, 1)
+		go func() {
+			heads := mgr.Heads(headCtx)
+			if len(heads) == 1 {
+				mgr.RequeueWorkload(ctx, &heads[0], RequeueReasonInFlightWalltimeLimit)
+				mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 45*time.Second)
+			}
+			close(rearmed)
+		}()
+
+		// Trigger completion/eviction wakeup; stale 90s timer must be cancelled before
+		// requeue+Broadcast so the scheduler goroutine's freshly armed 45s timer survives.
+		mgr.QueueAssociatedInadmissibleWorkloadsAfter(ctx, finishedWl, nil)
+		select {
+		case <-rearmed:
+		case <-time.After(2 * time.Second):
+			headCancel()
+			t.Fatalf("iter %d: timed out waiting for scheduler goroutine to re-arm timer", i)
+		}
+		headCancel()
+
+		if !fakeClock.HasWaiters() || mgr.burnDown.pendingScopeCount() != 1 {
+			t.Fatalf("iter %d: freshly re-armed timer was wiped (hasWaiters=%t, pending=%d)", i, fakeClock.HasWaiters(), mgr.burnDown.pendingScopeCount())
+		}
+		// Verify the surviving 45s timer actually fires at 45s.
+		fakeClock.Step(45 * time.Second)
+		waitForCondition(t, 2*time.Second, "re-armed 45s timer to wake blocked-wl", func() bool {
+			return len(mgr.Dump()["cq1"]) == 1
+		})
+		popped := mgr.Heads(ctx)
+		if len(popped) != 1 || !mgr.RequeueWorkload(ctx, &popped[0], RequeueReasonInFlightWalltimeLimit) {
+			t.Fatalf("iter %d: failed to re-mark blocked-wl inadmissible", i)
+		}
 	}
 }
