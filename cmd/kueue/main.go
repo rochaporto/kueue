@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 
@@ -53,8 +54,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/tas"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
+	walltimecontroller "sigs.k8s.io/kueue/pkg/controller/walltime"
 	"sigs.k8s.io/kueue/pkg/debugger"
 	"sigs.k8s.io/kueue/pkg/features"
+	hierarchywalltime "sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/queue"
 	"sigs.k8s.io/kueue/pkg/scheduler"
@@ -232,6 +235,12 @@ func setupIndexes(ctx context.Context, mgr ctrl.Manager, cfg *configapi.Configur
 		}
 	}
 
+	if features.Enabled(features.WalltimePolicy) {
+		if err := walltimecontroller.SetupIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+			return fmt.Errorf("could not setup walltime indexer: %w", err)
+		}
+	}
+
 	opts := []jobframework.Option{
 		jobframework.WithEnabledFrameworks(cfg.Integrations.Frameworks),
 	}
@@ -243,7 +252,9 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, cCache *cache.Cache
 	// certs are all in place.
 	cert.WaitForCertsReady(setupLog, certsReady)
 
-	if failedCtrl, err := core.SetupControllers(mgr, queues, cCache, cfg); err != nil {
+	walltimeResolver, coreOpts, webhookOpts := newWalltimeWiring(mgr)
+
+	if failedCtrl, err := core.SetupControllers(mgr, queues, cCache, cfg, coreOpts...); err != nil {
 		setupLog.Error(err, "Unable to create controller", "controller", failedCtrl)
 		os.Exit(1)
 	}
@@ -281,11 +292,56 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, cCache *cache.Cache
 		}
 	}
 
-	if failedWebhook, err := webhooks.Setup(mgr); err != nil {
+	if features.Enabled(features.WalltimePolicy) {
+		if err := setupWalltimePolicyController(mgr); err != nil {
+			setupLog.Error(err, "Could not setup WalltimePolicy controller")
+			os.Exit(1)
+		}
+	}
+
+	if failedWebhook, err := webhooks.Setup(mgr, webhookOpts...); err != nil {
 		setupLog.Error(err, "Unable to create webhook", "webhook", failedWebhook)
 		os.Exit(1)
 	}
 
+	opts := buildJobframeworkOptions(cfg, cCache, queues, serverVersionFetcher, walltimeResolver)
+	if err := jobframework.SetupControllers(ctx, mgr, setupLog, opts...); err != nil {
+		setupLog.Error(err, "Unable to create controller or webhook", "kubernetesVersion", serverVersionFetcher.GetServerVersion())
+		os.Exit(1)
+	}
+}
+
+func newWalltimeWiring(mgr ctrl.Manager) (*hierarchywalltime.Resolver, []core.Option, []webhooks.WorkloadWebhookOption) {
+	if !features.Enabled(features.WalltimePolicy) {
+		return nil, nil, nil
+	}
+	resolver := hierarchywalltime.NewResolver(mgr.GetClient())
+	return resolver,
+		[]core.Option{core.WithWalltimeEvaluator(resolver)},
+		[]webhooks.WorkloadWebhookOption{webhooks.WithWalltimeEvaluator(resolver)}
+}
+
+func setupWalltimePolicyController(mgr ctrl.Manager) error {
+	if !features.Enabled(features.WalltimePolicy) {
+		return nil
+	}
+	if mgr == nil {
+		return errors.New("manager must not be nil")
+	}
+	wpRec := walltimecontroller.NewReconciler(
+		mgr.GetClient(),
+		mgr.GetEventRecorderFor("kueue-walltimepolicy-controller"),
+	)
+	return wpRec.SetupWithManager(mgr)
+}
+
+func buildJobframeworkOptions(
+	cfg *configapi.Configuration,
+	cCache *cache.Cache,
+	queues *queue.Manager,
+	serverVersionFetcher *kubeversion.ServerVersionFetcher,
+	walltimeResolver *hierarchywalltime.Resolver,
+) []jobframework.Option {
 	opts := []jobframework.Option{
 		jobframework.WithManageJobsWithoutQueueName(cfg.ManageJobsWithoutQueueName),
 		jobframework.WithWaitForPodsReady(cfg.WaitForPodsReady),
@@ -298,10 +354,10 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, cCache *cache.Cache
 		jobframework.WithCache(cCache),
 		jobframework.WithQueues(queues),
 	}
-	if err := jobframework.SetupControllers(ctx, mgr, setupLog, opts...); err != nil {
-		setupLog.Error(err, "Unable to create controller or webhook", "kubernetesVersion", serverVersionFetcher.GetServerVersion())
-		os.Exit(1)
+	if walltimeResolver != nil {
+		opts = append(opts, jobframework.WithWalltimeEvaluator(walltimeResolver))
 	}
+	return opts
 }
 
 // setupProbeEndpoints registers the health endpoints

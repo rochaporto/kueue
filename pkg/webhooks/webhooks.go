@@ -18,12 +18,15 @@ package webhooks
 
 import (
 	ctrl "sigs.k8s.io/controller-runtime"
+
+	"sigs.k8s.io/kueue/pkg/features"
+	hierarchywalltime "sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 )
 
 // Setup sets up the webhooks for core controllers. It returns the name of the
 // webhook that failed to create and an error, if any.
-func Setup(mgr ctrl.Manager) (string, error) {
-	if err := setupWebhookForWorkload(mgr); err != nil {
+func Setup(mgr ctrl.Manager, opts ...WorkloadWebhookOption) (string, error) {
+	if err := setupWorkloadWebhook(mgr, opts...); err != nil {
 		return "Workload", err
 	}
 
@@ -39,5 +42,26 @@ func Setup(mgr ctrl.Manager) (string, error) {
 		return "Cohort", err
 	}
 
+	if features.Enabled(features.WalltimePolicy) {
+		if err := SetupWalltimePolicyWebhook(mgr); err != nil {
+			return "WalltimePolicy", err
+		}
+	}
+
 	return "", nil
+}
+
+func setupWorkloadWebhook(mgr ctrl.Manager, opts ...WorkloadWebhookOption) error {
+	if features.Enabled(features.WalltimePolicy) {
+		workloadOpts := make([]WorkloadWebhookOption, 0, len(opts)+1)
+		if mgr != nil && NewWorkloadWebhook(opts...).walltimeEvaluator == nil {
+			workloadOpts = append(workloadOpts, WithWalltimeEvaluator(hierarchywalltime.NewResolver(mgr.GetClient())))
+		}
+		workloadOpts = append(workloadOpts, opts...)
+		return SetupWorkloadWebhook(mgr, workloadOpts...)
+	}
+	if len(opts) > 0 {
+		return SetupWorkloadWebhook(mgr, opts...)
+	}
+	return setupWebhookForWorkload(mgr)
 }
