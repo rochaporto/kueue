@@ -61,7 +61,9 @@ var (
 
 func TestWalltimeWebhooks(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
-	ginkgo.RunSpecs(t, "Walltime Webhooks Integration Suite")
+	if !ginkgo.RunSpecs(t, "Walltime Webhooks Integration Suite") {
+		t.Fatalf("Walltime Webhooks Integration Suite failed")
+	}
 }
 
 var _ = ginkgo.BeforeSuite(func() {
