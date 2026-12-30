@@ -1014,6 +1014,168 @@ func makeWorkloadWithGrace(name, ns string, grace *int64) *kueue.Workload {
 		}).Obj()
 }
 
+func TestWorkloadWebhookChainedDefaultThenValidateCreate(t *testing.T) {
+	realisticEnforceEvaluator := func() *fakeWalltimeEvaluator {
+		const defaultSec, maxSec int32 = 14400, 172800
+		return &fakeWalltimeEvaluator{
+			evaluateFn: func(_ context.Context, input walltimeutil.WorkloadInput) (walltimeutil.EvaluationResult, error) {
+				if input.RequestedWalltimeSeconds == nil {
+					return walltimeutil.EvaluationResult{
+						DefaultedWalltimeSeconds: ptr.To(defaultSec),
+						EffectiveWalltimeSeconds: ptr.To(defaultSec),
+						EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+						DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
+						Warnings:                 []string{"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h)."},
+					}, nil
+				}
+				req := *input.RequestedWalltimeSeconds
+				if req > maxSec {
+					return walltimeutil.EvaluationResult{
+						EffectiveWalltimeSeconds: ptr.To(req),
+						EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+						DecisionOutcome:          walltimeutil.DecisionOutcomeDeny,
+						Violations: []walltimeutil.Violation{{
+							PolicyName: "standard-tenant-queues", Field: "duration", Reason: "MaxWall", Message: "requested walltime exceeds effective max 48h",
+						}},
+					}, nil
+				}
+				return walltimeutil.EvaluationResult{
+					EffectiveWalltimeSeconds: ptr.To(req),
+					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+					DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+				}, nil
+			},
+		}
+	}
+
+	t.Run("Enforce DefaultTime chained Default then ValidateCreate emits warning and records metric", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		resetWalltimeDecisionMetrics(t)
+
+		wh := NewWorkloadWebhook(WithWalltimeEvaluator(realisticEnforceEvaluator()))
+		wl := makeQueueWorkload().Obj()
+		if err := wh.Default(context.Background(), wl); err != nil {
+			t.Fatalf("Default() unexpected error: %v", err)
+		}
+		if !ptr.Equal(wl.Spec.MaximumExecutionTimeSeconds, ptr.To[int32](14400)) {
+			t.Fatalf("after Default(), spec.maximumExecutionTimeSeconds = %v; want 14400", ptrVal(wl.Spec.MaximumExecutionTimeSeconds))
+		}
+		warnings, err := wh.ValidateCreate(context.Background(), wl)
+		if err != nil {
+			t.Fatalf("ValidateCreate() unexpected error: %v", err)
+		}
+		wantWarnings := admission.Warnings{"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h)."}
+		if diff := cmp.Diff(wantWarnings, warnings); diff != "" {
+			t.Errorf("ValidateCreate() warnings mismatch (-want +got):\n%s", diff)
+		}
+		if got := testutil.ToFloat64(metrics.WalltimePolicyDecisionsTotal.WithLabelValues("unknown", "Enforce", "default", "DefaultTime")); got != 1 {
+			t.Errorf("DefaultTime metric = %v; want 1", got)
+		}
+		// Subsequent pre-admission ValidateUpdate must not re-emit DefaultTime warning or double-count metric.
+		updated := wl.DeepCopy()
+		updated.Spec.PodSets = []kueue.PodSet{{
+			Name: "main", Count: 3,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}}}}},
+		}}
+		if updateWarnings, err := wh.ValidateUpdate(context.Background(), wl, updated); err != nil || len(updateWarnings) != 0 {
+			t.Fatalf("ValidateUpdate() = (%v, %v); want (nil, nil)", updateWarnings, err)
+		}
+		if got := testutil.ToFloat64(metrics.WalltimePolicyDecisionsTotal.WithLabelValues("unknown", "Enforce", "default", "DefaultTime")); got != 1 {
+			t.Errorf("DefaultTime metric after update = %v; want 1", got)
+		}
+	})
+
+	t.Run("explicit spec equal to DefaultTime does not emit false DefaultTime warning or metric", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		resetWalltimeDecisionMetrics(t)
+
+		wh := NewWorkloadWebhook(WithWalltimeEvaluator(realisticEnforceEvaluator()))
+		wl := makeQueueWorkload().MaximumExecutionTimeSeconds(14400).Obj()
+		if err := wh.Default(context.Background(), wl); err != nil {
+			t.Fatalf("Default() unexpected error: %v", err)
+		}
+		if warnings, err := wh.ValidateCreate(context.Background(), wl); err != nil || len(warnings) != 0 {
+			t.Fatalf("ValidateCreate() = (%v, %v); want (nil, nil)", warnings, err)
+		}
+		if got := testutil.CollectAndCount(metrics.WalltimePolicyDecisionsTotal); got != 0 {
+			t.Errorf("WalltimePolicyDecisionsTotal series count = %d; want 0", got)
+		}
+	})
+
+	t.Run("user walltime label equal to DefaultTime does not emit false DefaultTime warning or metric", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		resetWalltimeDecisionMetrics(t)
+
+		wh := NewWorkloadWebhook(WithWalltimeEvaluator(realisticEnforceEvaluator()))
+		wl := makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "4h").Obj()
+		if err := wh.Default(context.Background(), wl); err != nil {
+			t.Fatalf("Default() unexpected error: %v", err)
+		}
+		if !ptr.Equal(wl.Spec.MaximumExecutionTimeSeconds, ptr.To[int32](14400)) {
+			t.Fatalf("spec.maximumExecutionTimeSeconds = %v; want 14400", ptrVal(wl.Spec.MaximumExecutionTimeSeconds))
+		}
+		if warnings, err := wh.ValidateCreate(context.Background(), wl); err != nil || len(warnings) != 0 {
+			t.Fatalf("ValidateCreate() = (%v, %v); want (nil, nil)", warnings, err)
+		}
+		if got := testutil.CollectAndCount(metrics.WalltimePolicyDecisionsTotal); got != 0 {
+			t.Errorf("WalltimePolicyDecisionsTotal series count = %d; want 0", got)
+		}
+	})
+
+	t.Run("forged walltime-defaulted annotation cannot bypass MaxWall validation", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		resetWalltimeDecisionMetrics(t)
+
+		wh := NewWorkloadWebhook(WithWalltimeEvaluator(realisticEnforceEvaluator()))
+		wl := makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj()
+		wl.Annotations = map[string]string{walltimeDefaultedAnnotation: "259200"}
+		if err := wh.Default(context.Background(), wl); err != nil {
+			t.Fatalf("Default() unexpected error: %v", err)
+		}
+		if _, err := wh.ValidateCreate(context.Background(), wl); err == nil || !strings.Contains(err.Error(), "exceeds effective max 48h") {
+			t.Fatalf("ValidateCreate() err = %v; want MaxWall rejection", err)
+		}
+		if got := testutil.ToFloat64(metrics.WalltimePolicyDecisionsTotal.WithLabelValues("standard-tenant-queues", "Enforce", "reject", "MaxWall")); got != 1 {
+			t.Errorf("MaxWall reject metric = %v; want 1", got)
+		}
+	})
+
+	t.Run("Audit mode chained Default then ValidateCreate never mutates and emits Audit warning", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		resetWalltimeDecisionMetrics(t)
+
+		eval := &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+			DefaultedWalltimeSeconds: ptr.To[int32](14400),
+			EnforcementMode:          walltimeutil.EnforcementModeAudit,
+			DecisionOutcome:          walltimeutil.DecisionOutcomeAudit,
+			Warnings:                 []string{"[Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode."},
+			AuditFindings: []walltimeutil.AuditFinding{{
+				PolicyName: "standard-tenant-queues", Action: "default", Reason: "DefaultTime",
+				Message: "no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode.",
+			}},
+		}}
+		wh := NewWorkloadWebhook(WithWalltimeEvaluator(eval))
+		wl := makeQueueWorkload().Obj()
+		orig := wl.DeepCopy()
+		if err := wh.Default(context.Background(), wl); err != nil {
+			t.Fatalf("Default() unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(orig, wl); diff != "" {
+			t.Fatalf("Default() in Audit mode mutated Workload (-want +got):\n%s", diff)
+		}
+		warnings, err := wh.ValidateCreate(context.Background(), wl)
+		if err != nil {
+			t.Fatalf("ValidateCreate() unexpected error in Audit mode: %v", err)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "[Audit]") {
+			t.Errorf("ValidateCreate() warnings = %v; want [Audit] warning", warnings)
+		}
+		if got := testutil.ToFloat64(metrics.WalltimePolicyDecisionsTotal.WithLabelValues("standard-tenant-queues", "Audit", "default", "DefaultTime")); got != 1 {
+			t.Errorf("Audit metric = %v; want 1", got)
+		}
+	})
+}
+
 func ptrVal(p *int32) any {
 	if p == nil {
 		return nil

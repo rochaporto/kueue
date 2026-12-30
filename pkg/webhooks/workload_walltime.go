@@ -19,6 +19,7 @@ package webhooks
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -51,6 +52,11 @@ const (
 	walltimeMetricReasonAuditFinding    = "AuditFinding"
 
 	walltimeUnknownPolicyName = "unknown"
+
+	// walltimeDefaultedAnnotation marks a Workload whose spec.maximumExecutionTimeSeconds
+	// was injected by DefaultTime in Default so ValidateCreate can emit the DefaultTime
+	// warning and decision metric across separate mutating/validating admission calls.
+	walltimeDefaultedAnnotation = "kueue.x-k8s.io/walltime-defaulted"
 )
 
 // defaultWorkloadWalltime translates user-provided walltime labels and injects
@@ -88,6 +94,10 @@ func (w *WorkloadWebhook) defaultWorkloadWalltime(ctx context.Context, wl *kueue
 	if res.EnforcementMode == walltimeutil.EnforcementModeEnforce && res.DefaultedWalltimeSeconds != nil {
 		v := *res.DefaultedWalltimeSeconds
 		wl.Spec.MaximumExecutionTimeSeconds = &v
+		if wl.Annotations == nil {
+			wl.Annotations = make(map[string]string)
+		}
+		wl.Annotations[walltimeDefaultedAnnotation] = strconv.FormatInt(int64(v), 10)
 	}
 
 	return nil
@@ -97,7 +107,7 @@ func (w *WorkloadWebhook) defaultWorkloadWalltime(ctx context.Context, wl *kueue
 // exclusivity, and policy ceilings on Workload creation, returning warnings
 // for DefaultTime injections and Audit findings while recording decision metrics.
 func (w *WorkloadWebhook) validateWorkloadWalltimeCreate(ctx context.Context, wl *kueue.Workload) (admission.Warnings, field.ErrorList, error) {
-	return w.evaluateWorkloadWalltime(ctx, wl)
+	return w.evaluateWorkloadWalltime(ctx, wl, true)
 }
 
 // validateWorkloadWalltimeUpdate enforces post-admission immutability of
@@ -114,19 +124,40 @@ func (w *WorkloadWebhook) validateWorkloadWalltimeUpdate(ctx context.Context, ol
 		return nil, nil, nil
 	}
 
-	return w.evaluateWorkloadWalltime(ctx, newWL)
+	return w.evaluateWorkloadWalltime(ctx, newWL, false)
 }
 
-func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueue.Workload) (admission.Warnings, field.ErrorList, error) {
+func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueue.Workload, isCreate bool) (admission.Warnings, field.ErrorList, error) {
 	labelSeconds, _, labelErr := resolveWorkloadWalltimeLabels(wl)
 	if labelErr != nil {
 		return nil, field.ErrorList{labelErr}, nil
 	}
 
-	input := buildWalltimeInput(wl, labelSeconds)
-	res, err := w.walltimeEvaluator.Evaluate(ctx, input)
-	if err != nil {
-		return nil, nil, fmt.Errorf("evaluating walltime policy: %w", err)
+	var (
+		res walltimeutil.EvaluationResult
+		err error
+	)
+	if isCreate && isPolicyDefaultedWorkload(wl, labelSeconds) {
+		res, err = w.walltimeEvaluator.Evaluate(ctx, buildWalltimeInputWithRequested(wl, nil))
+		if err != nil {
+			return nil, nil, fmt.Errorf("evaluating walltime policy: %w", err)
+		}
+		// Verify that the current Enforce policy still injects the exact value stored on
+		// spec.maximumExecutionTimeSeconds; otherwise re-evaluate the actual spec value
+		// fail-closed so a stale or forged annotation can never bypass policy ceilings.
+		if res.EnforcementMode != walltimeutil.EnforcementModeEnforce ||
+			res.DefaultedWalltimeSeconds == nil ||
+			*res.DefaultedWalltimeSeconds != *wl.Spec.MaximumExecutionTimeSeconds {
+			res, err = w.walltimeEvaluator.Evaluate(ctx, buildWalltimeInput(wl, labelSeconds))
+			if err != nil {
+				return nil, nil, fmt.Errorf("evaluating walltime policy: %w", err)
+			}
+		}
+	} else {
+		res, err = w.walltimeEvaluator.Evaluate(ctx, buildWalltimeInput(wl, labelSeconds))
+		if err != nil {
+			return nil, nil, fmt.Errorf("evaluating walltime policy: %w", err)
+		}
 	}
 
 	recordWalltimePolicyDecisions(res)
@@ -147,6 +178,18 @@ func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueu
 	return warnings, allErrs, nil
 }
 
+func isPolicyDefaultedWorkload(wl *kueue.Workload, labelSeconds *int32) bool {
+	if labelSeconds != nil || wl.Spec.MaximumExecutionTimeSeconds == nil {
+		return false
+	}
+	raw, ok := wl.GetAnnotations()[walltimeDefaultedAnnotation]
+	if !ok || raw == "" {
+		return false
+	}
+	v, err := strconv.ParseInt(raw, 10, 32)
+	return err == nil && int32(v) == *wl.Spec.MaximumExecutionTimeSeconds
+}
+
 func resolveWorkloadWalltimeLabels(wl *kueue.Workload) (*int32, bool, *field.Error) {
 	labels := wl.GetLabels()
 	walltimeVal, hasWalltime := labels[controllerconsts.WalltimeLabel]
@@ -165,8 +208,6 @@ func resolveWorkloadWalltimeLabels(wl *kueue.Workload) (*int32, bool, *field.Err
 }
 
 func buildWalltimeInput(wl *kueue.Workload, labelSeconds *int32) walltimeutil.WorkloadInput {
-	totalResources, maxGrace := aggregatePodSetsWalltimeAttributes(wl.Spec.PodSets)
-
 	var requested *int32
 	if wl.Spec.MaximumExecutionTimeSeconds != nil {
 		v := *wl.Spec.MaximumExecutionTimeSeconds
@@ -175,6 +216,11 @@ func buildWalltimeInput(wl *kueue.Workload, labelSeconds *int32) walltimeutil.Wo
 		v := *labelSeconds
 		requested = &v
 	}
+	return buildWalltimeInputWithRequested(wl, requested)
+}
+
+func buildWalltimeInputWithRequested(wl *kueue.Workload, requested *int32) walltimeutil.WorkloadInput {
+	totalResources, maxGrace := aggregatePodSetsWalltimeAttributes(wl.Spec.PodSets)
 
 	queueName := wl.Spec.QueueName
 	if queueName == "" {
