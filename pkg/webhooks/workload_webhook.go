@@ -24,6 +24,7 @@ import (
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
@@ -36,17 +37,49 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/slices"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-type WorkloadWebhook struct{}
+type WorkloadWebhook struct {
+	walltimeEvaluator walltimeutil.Evaluator
+}
 
-func setupWebhookForWorkload(mgr ctrl.Manager) error {
+// WorkloadWebhookOption configures optional behavior on WorkloadWebhook.
+type WorkloadWebhookOption func(*WorkloadWebhook)
+
+// WithWalltimeEvaluator configures the walltime policy evaluator used by WorkloadWebhook
+// when the WalltimePolicy feature gate is enabled.
+func WithWalltimeEvaluator(eval walltimeutil.Evaluator) WorkloadWebhookOption {
+	return func(w *WorkloadWebhook) {
+		w.walltimeEvaluator = eval
+	}
+}
+
+// NewWorkloadWebhook constructs a WorkloadWebhook with the supplied options.
+func NewWorkloadWebhook(opts ...WorkloadWebhookOption) *WorkloadWebhook {
+	w := &WorkloadWebhook{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
+	}
+	return w
+}
+
+// SetupWorkloadWebhook registers the Workload mutating and validating webhooks
+// with the controller manager.
+func SetupWorkloadWebhook(mgr ctrl.Manager, opts ...WorkloadWebhookOption) error {
+	w := NewWorkloadWebhook(opts...)
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(&kueue.Workload{}).
-		WithDefaulter(&WorkloadWebhook{}).
-		WithValidator(&WorkloadWebhook{}).
+		WithDefaulter(w).
+		WithValidator(w).
 		Complete()
+}
+
+func setupWebhookForWorkload(mgr ctrl.Manager) error {
+	return SetupWorkloadWebhook(mgr)
 }
 
 // +kubebuilder:webhook:path=/mutate-kueue-x-k8s-io-v1beta1-workload,mutating=true,failurePolicy=fail,sideEffects=None,groups=kueue.x-k8s.io,resources=workloads,verbs=create,versions=v1beta1,name=mworkload.kb.io,admissionReviewVersions=v1
@@ -66,6 +99,12 @@ func (w *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error
 		}
 	}
 
+	if features.Enabled(features.WalltimePolicy) && w.walltimeEvaluator != nil {
+		if err := w.defaultWorkloadWalltime(ctx, wl); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -78,7 +117,19 @@ func (w *WorkloadWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 	wl := obj.(*kueue.Workload)
 	log := ctrl.LoggerFrom(ctx).WithName("workload-webhook")
 	log.V(5).Info("Validating create", "workload", klog.KObj(wl))
-	return nil, ValidateWorkload(wl).ToAggregate()
+
+	allErrs := ValidateWorkload(wl)
+	var warnings admission.Warnings
+	if features.Enabled(features.WalltimePolicy) && w.walltimeEvaluator != nil {
+		wtWarnings, wtErrs, evalErr := w.validateWorkloadWalltimeCreate(ctx, wl)
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+		if evalErr != nil {
+			return warnings, utilerrors.NewAggregate([]error{allErrs.ToAggregate(), evalErr})
+		}
+	}
+
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -87,7 +138,19 @@ func (w *WorkloadWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 	oldWL := oldObj.(*kueue.Workload)
 	log := ctrl.LoggerFrom(ctx).WithName("workload-webhook")
 	log.V(5).Info("Validating update", "workload", klog.KObj(newWL))
-	return nil, ValidateWorkloadUpdate(newWL, oldWL).ToAggregate()
+
+	allErrs := ValidateWorkloadUpdate(newWL, oldWL)
+	var warnings admission.Warnings
+	if features.Enabled(features.WalltimePolicy) && w.walltimeEvaluator != nil {
+		wtWarnings, wtErrs, evalErr := w.validateWorkloadWalltimeUpdate(ctx, oldWL, newWL)
+		warnings = append(warnings, wtWarnings...)
+		allErrs = append(allErrs, wtErrs...)
+		if evalErr != nil {
+			return warnings, utilerrors.NewAggregate([]error{allErrs.ToAggregate(), evalErr})
+		}
+	}
+
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type
