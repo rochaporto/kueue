@@ -209,6 +209,27 @@ func (w *WalltimePolicyWrapper) MaxPerJobLimits(limits ...kueuealpha.ResourceTim
 	return w
 }
 
+// InFlightLimit appends an in-flight resource-time limit entry to spec.inFlightLimit.
+func (w *WalltimePolicyWrapper) InFlightLimit(name corev1.ResourceName, limitSeconds int64) *WalltimePolicyWrapper {
+	w.Spec.InFlightLimit = append(w.Spec.InFlightLimit, kueuealpha.ResourceTimeLimit{
+		Name:         name,
+		LimitSeconds: limitSeconds,
+	})
+	return w
+}
+
+// InFlightLimits replaces spec.inFlightLimit with a copy of limits.
+func (w *WalltimePolicyWrapper) InFlightLimits(limits ...kueuealpha.ResourceTimeLimit) *WalltimePolicyWrapper {
+	if len(limits) == 0 {
+		w.Spec.InFlightLimit = nil
+		return w
+	}
+	copied := make([]kueuealpha.ResourceTimeLimit, len(limits))
+	copy(copied, limits)
+	w.Spec.InFlightLimit = copied
+	return w
+}
+
 // Condition sets or updates a status condition on the WalltimePolicy.
 func (w *WalltimePolicyWrapper) Condition(cond metav1.Condition) *WalltimePolicyWrapper {
 	apimeta.SetStatusCondition(&w.Status.Conditions, cond)

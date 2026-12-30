@@ -153,6 +153,14 @@ const (
 	// Enables WalltimePolicy CRD, hierarchical walltime defaults and ceilings,
 	// human-readable walltime duration labels, and pre-expiry observability.
 	WalltimePolicy featuregate.Feature = "WalltimePolicy"
+
+	// owner: @ricrocha
+	// alpha: v0.10
+	//
+	// Enables stateless in-flight resource-time quotas (WalltimePolicy.spec.inFlightLimit,
+	// Slurm GrpTRESRunMins) evaluated in the core scheduler before QuotaReserved.
+	// Requires WalltimePolicy to be enabled.
+	InFlightResourceTimeQuotas featuregate.Feature = "InFlightResourceTimeQuotas"
 )
 
 func init() {
@@ -183,15 +191,39 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	AdmissionCheckValidationRules:       {Default: false, PreRelease: featuregate.Deprecated},
 	KeepQuotaForProvReqRetry:            {Default: false, PreRelease: featuregate.Deprecated},
 	WalltimePolicy:                      {Default: false, PreRelease: featuregate.Alpha},
+	InFlightResourceTimeQuotas:          {Default: false, PreRelease: featuregate.Alpha},
+}
+
+// featureGatePrerequisites declares prerequisite feature gates that must also be
+// enabled for a dependent feature gate to evaluate as enabled.
+var featureGatePrerequisites = map[featuregate.Feature][]featuregate.Feature{
+	InFlightResourceTimeQuotas: {WalltimePolicy},
 }
 
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {
 	featuregatetesting.SetFeatureGateDuringTest(tb, utilfeature.DefaultFeatureGate, f, value)
 }
 
-// Enabled is helper for `utilfeature.DefaultFeatureGate.Enabled()`
+// Enabled is helper for `utilfeature.DefaultFeatureGate.Enabled()` that also enforces
+// any prerequisite feature gates declared in featureGatePrerequisites, failing closed
+// when a prerequisite is disabled.
 func Enabled(f featuregate.Feature) bool {
-	return utilfeature.DefaultFeatureGate.Enabled(f)
+	if !utilfeature.DefaultFeatureGate.Enabled(f) {
+		return false
+	}
+	for _, prereq := range featureGatePrerequisites[f] {
+		if !Enabled(prereq) {
+			return false
+		}
+	}
+	return true
+}
+
+// InFlightResourceTimeQuotasEnabled reports whether InFlightResourceTimeQuotas is
+// effectively enabled, requiring both InFlightResourceTimeQuotas and its prerequisite
+// WalltimePolicy feature gate to be enabled.
+func InFlightResourceTimeQuotasEnabled() bool {
+	return Enabled(InFlightResourceTimeQuotas)
 }
 
 // SetEnable helper function that can be used to set the enabled value of a feature gate,

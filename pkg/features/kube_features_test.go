@@ -58,3 +58,66 @@ func TestWalltimePolicyFeatureGateDefault(t *testing.T) {
 		t.Error("WalltimePolicy should return to disabled after subtest cleanup")
 	}
 }
+
+func TestInFlightResourceTimeQuotasFeatureGate(t *testing.T) {
+	spec, ok := defaultFeatureGates[InFlightResourceTimeQuotas]
+	if !ok {
+		t.Fatalf("feature gate %q is not registered in defaultFeatureGates", InFlightResourceTimeQuotas)
+	}
+	if spec.PreRelease != featuregate.Alpha {
+		t.Errorf("InFlightResourceTimeQuotas PreRelease = %q, want %q", spec.PreRelease, featuregate.Alpha)
+	}
+	if spec.Default {
+		t.Errorf("InFlightResourceTimeQuotas Default = %v, want false", spec.Default)
+	}
+	if Enabled(InFlightResourceTimeQuotas) || InFlightResourceTimeQuotasEnabled() {
+		t.Error("InFlightResourceTimeQuotas should be disabled by default")
+	}
+
+	cases := map[string]struct {
+		walltimePolicy bool
+		inFlightQuotas bool
+		wantEnabled    bool
+	}{
+		"both disabled (default)": {
+			walltimePolicy: false,
+			inFlightQuotas: false,
+			wantEnabled:    false,
+		},
+		"WalltimePolicy enabled, InFlightResourceTimeQuotas default false": {
+			walltimePolicy: true,
+			inFlightQuotas: false,
+			wantEnabled:    false,
+		},
+		"InFlightResourceTimeQuotas enabled without WalltimePolicy prerequisite fails closed": {
+			walltimePolicy: false,
+			inFlightQuotas: true,
+			wantEnabled:    false,
+		},
+		"both WalltimePolicy and InFlightResourceTimeQuotas enabled": {
+			walltimePolicy: true,
+			inFlightQuotas: true,
+			wantEnabled:    true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			SetFeatureGateDuringTest(t, WalltimePolicy, tc.walltimePolicy)
+			SetFeatureGateDuringTest(t, InFlightResourceTimeQuotas, tc.inFlightQuotas)
+
+			if got := Enabled(InFlightResourceTimeQuotas); got != tc.wantEnabled {
+				t.Errorf("Enabled(InFlightResourceTimeQuotas) = %v, want %v (WalltimePolicy=%v, InFlightResourceTimeQuotas=%v)",
+					got, tc.wantEnabled, tc.walltimePolicy, tc.inFlightQuotas)
+			}
+			if got := InFlightResourceTimeQuotasEnabled(); got != tc.wantEnabled {
+				t.Errorf("InFlightResourceTimeQuotasEnabled() = %v, want %v (WalltimePolicy=%v, InFlightResourceTimeQuotas=%v)",
+					got, tc.wantEnabled, tc.walltimePolicy, tc.inFlightQuotas)
+			}
+		})
+	}
+
+	if Enabled(InFlightResourceTimeQuotas) || InFlightResourceTimeQuotasEnabled() {
+		t.Error("InFlightResourceTimeQuotas should return to disabled after subtest cleanup")
+	}
+}
