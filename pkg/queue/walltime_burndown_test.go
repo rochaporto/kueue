@@ -685,7 +685,7 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 		}
 	})
 
-	t.Run("DeleteWorkload on completed/evicted/admitted workload cancels pending timers early", func(t *testing.T) {
+	t.Run("DeleteWorkload on completed, evicted, or admitted workload cancels pending timers early", func(t *testing.T) {
 		cases := map[string]func() *kueue.Workload{
 			"finished workload": func() *kueue.Workload {
 				return utiltesting.MakeWorkload("running-wl", defaultNamespace).
