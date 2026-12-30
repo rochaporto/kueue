@@ -640,6 +640,26 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
+      path: /validate-kueue-x-k8s-io-v1alpha1-walltimepolicy
+  failurePolicy: Fail
+  name: vwalltimepolicy.kb.io
+  rules:
+  - apiGroups:
+    - kueue.x-k8s.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - walltimepolicies
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
       path: /validate-kueue-x-k8s-io-v1beta1-workload
   failurePolicy: Fail
   name: vworkload.kb.io
