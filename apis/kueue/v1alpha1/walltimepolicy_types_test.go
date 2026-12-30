@@ -383,11 +383,19 @@ func TestWalltimePolicyJSONRoundTrip(t *testing.T) {
 	}
 
 	t.Run("unknown field rejected by strict decoder", func(t *testing.T) {
-		var decoded WalltimePolicy
-		dec := json.NewDecoder(bytes.NewBufferString(`{"spec":{"unknownField":123}}`))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&decoded); err == nil {
-			t.Fatal("expected error decoding unknown field, got nil")
+		unknownInputs := map[string]string{
+			"unknown spec field":          `{"spec":{"unknownField":123}}`,
+			"unknown inFlightLimit field": `{"spec":{"inFlightLimit":[{"name":"nvidia.com/gpu","limitSeconds":7372800,"unknownKey":1}]}}`,
+		}
+		for name, raw := range unknownInputs {
+			t.Run(name, func(t *testing.T) {
+				var decoded WalltimePolicy
+				dec := json.NewDecoder(bytes.NewBufferString(raw))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&decoded); err == nil {
+					t.Fatalf("expected error decoding %s, got nil", name)
+				}
+			})
 		}
 	})
 }
@@ -493,6 +501,23 @@ spec:
 			t.Errorf("YAML output unexpectedly contains inFlightLimit:\n%s", string(yamlBytes))
 		}
 	})
+
+	t.Run("strict YAML decode rejects unknown key inside inFlightLimit entry", func(t *testing.T) {
+		rawYAML := `apiVersion: kueue.x-k8s.io/v1alpha1
+kind: WalltimePolicy
+metadata:
+  name: invalid-inflight-key
+spec:
+  inFlightLimit:
+    - name: nvidia.com/gpu
+      limitSeconds: 7372800
+      extraField: true
+`
+		var decoded WalltimePolicy
+		if err := yaml.UnmarshalStrict([]byte(rawYAML), &decoded); err == nil {
+			t.Fatal("expected yaml.UnmarshalStrict to reject unknown key inside inFlightLimit entry, got nil")
+		}
+	})
 }
 
 func TestWalltimePolicyCRDInFlightLimitSchema(t *testing.T) {
@@ -500,6 +525,21 @@ func TestWalltimePolicyCRDInFlightLimitSchema(t *testing.T) {
 	raw, err := os.ReadFile(crdPath)
 	if err != nil {
 		t.Fatalf("failed to read generated CRD %s: %v", crdPath, err)
+	}
+
+	helmCRDPath := filepath.Join("..", "..", "..", "charts", "kueue", "templates", "crd", "kueue.x-k8s.io_walltimepolicies.yaml")
+	helmRaw, err := os.ReadFile(helmCRDPath)
+	if err != nil {
+		t.Fatalf("failed to read generated Helm CRD %s: %v", helmCRDPath, err)
+	}
+	const versionsMarker = "\n  versions:\n"
+	_, crdVersions, okCRD := strings.Cut(string(raw), versionsMarker)
+	_, helmVersions, okHelm := strings.Cut(string(helmRaw), versionsMarker)
+	if !okCRD || !okHelm {
+		t.Fatalf("failed to locate versions section in CRD (%v) or Helm CRD (%v)", okCRD, okHelm)
+	}
+	if diff := cmp.Diff(crdVersions, helmVersions); diff != "" {
+		t.Errorf("Helm chart CRD spec.versions drifted from config/components/crd (-crd +helm):\n%s", diff)
 	}
 
 	var crd struct {
