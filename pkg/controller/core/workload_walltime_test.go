@@ -108,6 +108,7 @@ type walltimeTestHarness struct {
 	recorder       *utiltesting.EventRecorder
 	clock          *testingclock.FakeClock
 	statusPatchCnt *atomic.Int32
+	metaPatchCnt   *atomic.Int32
 	cqCache        *cache.Cache
 	qManager       *queue.Manager
 	ctx            context.Context
@@ -121,10 +122,15 @@ func newWalltimeTestHarness(t *testing.T, now time.Time, objs []client.Object, o
 	metrics.WorkloadWalltimeRemainingSeconds.Reset()
 
 	var statusPatchCnt atomic.Int32
+	var metaPatchCnt atomic.Int32
 	clientBuilder := utiltesting.NewClientBuilder().
 		WithObjects(objs...).
 		WithStatusSubresource(objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, clnt client.WithWatch, obj client.Object, patch client.Patch, patchOpts ...client.PatchOption) error {
+				metaPatchCnt.Add(1)
+				return clnt.Patch(ctx, obj, patch, patchOpts...)
+			},
 			SubResourcePatch: func(ctx context.Context, clnt client.Client, subResourceName string, obj client.Object, patch client.Patch, patchOpts ...client.SubResourcePatchOption) error {
 				if subResourceName == "status" {
 					statusPatchCnt.Add(1)
@@ -150,6 +156,7 @@ func newWalltimeTestHarness(t *testing.T, now time.Time, objs []client.Object, o
 		recorder:       recorder,
 		clock:          fakeClock,
 		statusPatchCnt: &statusPatchCnt,
+		metaPatchCnt:   &metaPatchCnt,
 		cqCache:        cqCache,
 		qManager:       qManager,
 		ctx:            ctx,
@@ -598,6 +605,7 @@ func TestWorkloadWalltimePreExpiryWarningDeduplicationAndOwnerEvent(t *testing.T
 
 	// 3. Exactly at expiresAt - warningLeadTime (T0 + 45m) -> emit exactly 1 warning on Workload and 1 on owner JobSet.
 	patchesBeforeWarn := h.statusPatchCnt.Load()
+	metaBeforeWarn := h.metaPatchCnt.Load()
 	h.clock.SetTime(t0.Add(45 * time.Minute))
 	res, err = h.reconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key})
 	if err != nil {
@@ -607,7 +615,17 @@ func TestWorkloadWalltimePreExpiryWarningDeduplicationAndOwnerEvent(t *testing.T
 		t.Errorf("T0+45m RequeueAfter = %v, want 15m", res.RequeueAfter)
 	}
 	if h.statusPatchCnt.Load() != patchesBeforeWarn {
-		t.Errorf("warning emission must not write to etcd: patch count = %d, want %d", h.statusPatchCnt.Load(), patchesBeforeWarn)
+		t.Errorf("warning emission must not write to Workload status: status patch count = %d, want %d", h.statusPatchCnt.Load(), patchesBeforeWarn)
+	}
+	if h.metaPatchCnt.Load() != metaBeforeWarn+1 {
+		t.Errorf("warning emission should persist dedup annotation once: meta patch count = %d, want %d", h.metaPatchCnt.Load(), metaBeforeWarn+1)
+	}
+	warnedWL := &kueue.Workload{}
+	if err := h.client.Get(h.ctx, key, warnedWL); err != nil {
+		t.Fatalf("Get() after warning error = %v", err)
+	}
+	if gotEpoch := warnedWL.Annotations[walltimeWarningEpochAnnotation]; gotEpoch != t0.Format(time.RFC3339) {
+		t.Errorf("persisted warning epoch annotation = %q, want %q", gotEpoch, t0.Format(time.RFC3339))
 	}
 	warnEvents := filterEventsByReason(h.recorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon)
 	if len(warnEvents) != 2 {
@@ -1149,5 +1167,272 @@ func TestWalltimeWarningTrackerConcurrency(t *testing.T) {
 		if tracker.hasWarned(key, epoch) {
 			t.Errorf("hasWarned(%v, %+v) = true, want false after clear", key, epoch)
 		}
+	}
+}
+
+func TestWorkloadWalltimeWarningDeduplicationSurvivesRestart(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	jobSetGVK := schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+	wl := utiltesting.MakeWorkload("wl-restart", "team-ml").
+		UID("uid-wl-restart").
+		Queue("lq-h100").
+		ReserveQuota(utiltesting.MakeAdmission("cq-h100").Obj()).
+		AdmittedAt(true, t0).
+		MaximumExecutionTimeSeconds(3600).
+		ControllerReference(jobSetGVK, "train-jobset", "uid-jobset-restart").
+		Obj()
+
+	eval := &fakeWalltimeEvaluator{leadTime: 15 * time.Minute}
+	h := newWalltimeTestHarness(t, t0, []client.Object{wl}, WithWalltimeEvaluator(eval))
+	h.addQueuePair(t, "cq-h100", "lq-h100", "team-ml")
+	key := client.ObjectKeyFromObject(wl)
+
+	// 1. Initial reconcile at T0 stamps status.expiresAt; no warning yet.
+	if _, err := h.reconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("T0 Reconcile() error = %v", err)
+	}
+	if h.metaPatchCnt.Load() != 0 {
+		t.Fatalf("T0 meta patch count = %d, want 0", h.metaPatchCnt.Load())
+	}
+
+	// 2. At T0+45m, first controller emits WalltimeExpiringSoon pair and persists epoch marker.
+	h.clock.SetTime(t0.Add(45 * time.Minute))
+	if _, err := h.reconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("T0+45m Reconcile() error = %v", err)
+	}
+	if warnEvents := filterEventsByReason(h.recorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 2 {
+		t.Fatalf("T0+45m expected 2 WalltimeExpiringSoon events, got %d: %+v", len(warnEvents), warnEvents)
+	}
+
+	// 3. Simulate controller restart / leadership failover at T0+50m:
+	// create a brand-new WorkloadReconciler with an empty in-memory tracker and fresh EventRecorder.
+	restartedRecorder := &utiltesting.EventRecorder{}
+	restartedReconciler := NewWorkloadReconciler(h.client, h.qManager, h.cqCache, restartedRecorder, WithWalltimeEvaluator(eval))
+	restartedClock := testingclock.NewFakeClock(t0.Add(50 * time.Minute))
+	restartedReconciler.clock = restartedClock
+
+	statusBeforeRestart := h.statusPatchCnt.Load()
+	metaBeforeRestart := h.metaPatchCnt.Load()
+	res, err := restartedReconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key})
+	if err != nil {
+		t.Fatalf("restarted Reconcile() at T0+50m error = %v", err)
+	}
+	if res.RequeueAfter != 10*time.Minute {
+		t.Errorf("restarted Reconcile() RequeueAfter = %v, want 10m", res.RequeueAfter)
+	}
+	if warnEvents := filterEventsByReason(restartedRecorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 0 {
+		t.Fatalf("restarted controller emitted duplicate WalltimeExpiringSoon events for same epoch: %+v", warnEvents)
+	}
+	if h.statusPatchCnt.Load() != statusBeforeRestart {
+		t.Errorf("restarted reconcile issued unexpected status patch: got %d, want %d", h.statusPatchCnt.Load(), statusBeforeRestart)
+	}
+	if h.metaPatchCnt.Load() != metaBeforeRestart {
+		t.Errorf("restarted reconcile issued unexpected metadata patch: got %d, want %d", h.metaPatchCnt.Load(), metaBeforeRestart)
+	}
+	if gotVal := testutil.ToFloat64(metrics.WorkloadWalltimeRemainingSeconds.WithLabelValues("team-ml", "lq-h100", "cq-h100", "wl-restart")); gotVal != 600 {
+		t.Errorf("restarted remaining metric = %v, want 600", gotVal)
+	}
+
+	// 4. Stale informer cache object (missing the annotation) in restartedReconciler
+	// must still be suppressed because the in-memory cache was backfilled on step 3.
+	staleWL := &kueue.Workload{}
+	if err := h.client.Get(h.ctx, key, staleWL); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	staleWL.Annotations = nil
+	if _, err := restartedReconciler.reconcileWalltime(h.ctx, staleWL); err != nil {
+		t.Fatalf("reconcileWalltime(staleWL) error = %v", err)
+	}
+	if warnEvents := filterEventsByReason(restartedRecorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 0 {
+		t.Fatalf("stale cache copy caused duplicate WalltimeExpiringSoon events: %+v", warnEvents)
+	}
+
+	// 5. Eviction clears both status.expiresAt and persisted warning annotation;
+	// re-admission at T2 emits once for the new epoch and survives a second restart.
+	got := &kueue.Workload{}
+	if err := h.client.Get(h.ctx, key, got); err != nil {
+		t.Fatalf("Get() before eviction error = %v", err)
+	}
+	orig := got.DeepCopy()
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadEvicted,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadEvictedByPreemption,
+		Message:            "Preempted",
+		LastTransitionTime: metav1.NewTime(t0.Add(50 * time.Minute)),
+	})
+	got.Status.Admission = nil
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadQuotaReserved,
+		Status:             metav1.ConditionFalse,
+		Reason:             "Pending",
+		Message:            "Evicted",
+		LastTransitionTime: metav1.NewTime(t0.Add(50 * time.Minute)),
+	})
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadAdmitted,
+		Status:             metav1.ConditionFalse,
+		Reason:             "NoReservation",
+		Message:            "Evicted",
+		LastTransitionTime: metav1.NewTime(t0.Add(50 * time.Minute)),
+	})
+	got.Status.AccumulatedPastExexcutionTimeSeconds = ptr.To[int32](3000)
+	if err := h.client.Status().Patch(h.ctx, got, client.MergeFrom(orig)); err != nil {
+		t.Fatalf("patch eviction error = %v", err)
+	}
+	if _, err := restartedReconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("eviction Reconcile() error = %v", err)
+	}
+	if err := h.client.Get(h.ctx, key, got); err != nil {
+		t.Fatalf("Get() after eviction error = %v", err)
+	}
+	if got.Status.ExpiresAt != nil {
+		t.Errorf("ExpiresAt after eviction = %v, want nil", got.Status.ExpiresAt)
+	}
+	if _, exists := got.Annotations[walltimeWarningEpochAnnotation]; exists {
+		t.Errorf("warning epoch annotation still present after eviction: %v", got.Annotations)
+	}
+
+	// Re-admit at T2 with 600s remaining (<= 15m warningLeadTime).
+	t2 := t0.Add(90 * time.Minute)
+	restartedClock.SetTime(t2)
+	orig = got.DeepCopy()
+	got.Status.Admission = utiltesting.MakeAdmission("cq-h100").Obj()
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadEvicted,
+		Status:             metav1.ConditionFalse,
+		Reason:             "QuotaReserved",
+		Message:            "Re-admitted",
+		LastTransitionTime: metav1.NewTime(t2),
+	})
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadQuotaReserved,
+		Status:             metav1.ConditionTrue,
+		Reason:             "QuotaReserved",
+		Message:            "Re-admitted",
+		LastTransitionTime: metav1.NewTime(t2),
+	})
+	apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadAdmitted,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Admitted",
+		Message:            "Re-admitted",
+		LastTransitionTime: metav1.NewTime(t2),
+	})
+	for i := range got.Status.Conditions {
+		if got.Status.Conditions[i].Type == kueue.WorkloadAdmitted {
+			got.Status.Conditions[i].LastTransitionTime = metav1.NewTime(t2)
+		}
+	}
+	if err := h.client.Status().Patch(h.ctx, got, client.MergeFrom(orig)); err != nil {
+		t.Fatalf("patch re-admission error = %v", err)
+	}
+	if _, err := restartedReconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("re-admission Reconcile() error = %v", err)
+	}
+	if warnEvents := filterEventsByReason(restartedRecorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 2 {
+		t.Fatalf("new epoch expected 2 WalltimeExpiringSoon events, got %d: %+v", len(warnEvents), warnEvents)
+	}
+
+	// Second restart in epoch T2 must also suppress duplicates.
+	thirdRecorder := &utiltesting.EventRecorder{}
+	thirdReconciler := NewWorkloadReconciler(h.client, h.qManager, h.cqCache, thirdRecorder, WithWalltimeEvaluator(eval))
+	thirdReconciler.clock = testingclock.NewFakeClock(t2.Add(2 * time.Minute))
+	if _, err := thirdReconciler.Reconcile(h.ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("third controller Reconcile() error = %v", err)
+	}
+	if warnEvents := filterEventsByReason(thirdRecorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 0 {
+		t.Fatalf("third controller emitted duplicate events after restart in epoch T2: %+v", warnEvents)
+	}
+}
+
+func TestWorkloadWalltimeWarningAnnotationPatchErrorRetry(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+	t.Cleanup(metrics.WorkloadWalltimeRemainingSeconds.Reset)
+	metrics.WorkloadWalltimeRemainingSeconds.Reset()
+
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	wl := utiltesting.MakeWorkload("wl-meta-err", "team-a").
+		Queue("lq-a").
+		ReserveQuota(utiltesting.MakeAdmission("cq-a").Obj()).
+		AdmittedAt(true, t0).
+		MaximumExecutionTimeSeconds(3600).
+		Obj()
+
+	patchErr := errors.New("transient apiserver metadata patch failure")
+	var failMetaPatch atomic.Bool
+	failMetaPatch.Store(true)
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(wl).
+		WithStatusSubresource(wl).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, clnt client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if failMetaPatch.Load() {
+					return patchErr
+				}
+				return clnt.Patch(ctx, obj, patch, opts...)
+			},
+			SubResourcePatch: utiltesting.TreatSSAAsStrategicMerge,
+		}).
+		Build()
+
+	ctxWithLogger, _ := utiltesting.ContextWithLog(t)
+	ctx, cancel := context.WithCancel(ctxWithLogger)
+	defer cancel()
+
+	cq := utiltesting.MakeClusterQueue("cq-a").Obj()
+	lq := utiltesting.MakeLocalQueue("lq-a", "team-a").ClusterQueue("cq-a").Obj()
+	if err := cl.Create(ctx, cq); err != nil {
+		t.Fatalf("create cq: %v", err)
+	}
+	if err := cl.Create(ctx, lq); err != nil {
+		t.Fatalf("create lq: %v", err)
+	}
+
+	cqCache := cache.New(cl)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("add cq to cache: %v", err)
+	}
+	qManager := queue.NewManager(cl, cqCache)
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("add cq to manager: %v", err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("add lq to manager: %v", err)
+	}
+
+	recorder := &utiltesting.EventRecorder{}
+	eval := &fakeWalltimeEvaluator{leadTime: 15 * time.Minute}
+	rec := NewWorkloadReconciler(cl, qManager, cqCache, recorder, WithWalltimeEvaluator(eval))
+	rec.clock = testingclock.NewFakeClock(t0.Add(45 * time.Minute))
+
+	key := client.ObjectKeyFromObject(wl)
+
+	// 1. Metadata patch fails: returns wrapped error, does not emit event, does not poison cache.
+	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	if !errors.Is(err, patchErr) {
+		t.Fatalf("first Reconcile() error = %v, want wrapped %v", err, patchErr)
+	}
+	if warnEvents := filterEventsByReason(recorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 0 {
+		t.Fatalf("expected 0 events when annotation persistence fails, got %+v", warnEvents)
+	}
+
+	// 2. Once metadata patch recovers, retry persists annotation and emits exactly once.
+	failMetaPatch.Store(false)
+	if _, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	if warnEvents := filterEventsByReason(recorder.RecordedEvents, controllerconstants.WalltimeExpiringSoon); len(warnEvents) != 1 {
+		t.Fatalf("expected 1 WalltimeExpiringSoon event after recovery, got %d: %+v", len(warnEvents), warnEvents)
+	}
+	got := &kueue.Workload{}
+	if err := cl.Get(ctx, key, got); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if gotEpoch := got.Annotations[walltimeWarningEpochAnnotation]; gotEpoch != t0.Format(time.RFC3339) {
+		t.Errorf("persisted warning epoch = %q, want %q", gotEpoch, t0.Format(time.RFC3339))
 	}
 }

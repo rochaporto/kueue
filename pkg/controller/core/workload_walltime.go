@@ -37,6 +37,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+const (
+	// walltimeWarningEpochAnnotation persists the RFC3339 Admitted
+	// LastTransitionTime for which WalltimeExpiringSoon was already emitted so
+	// deduplication survives controller restarts and leadership failovers.
+	walltimeWarningEpochAnnotation = "kueue.x-k8s.io/walltime-warning-emitted-epoch"
+)
+
 // walltimeWarningEpoch uniquely identifies a single admission epoch of a Workload
 // so that WalltimeExpiringSoon events are emitted at most once per admission.
 type walltimeWarningEpoch struct {
@@ -139,16 +146,69 @@ func (r *WorkloadReconciler) reconcileWalltime(ctx context.Context, wl *kueue.Wo
 	}
 
 	// Emit a deduplicated WalltimeExpiringSoon Warning Event per admission epoch.
+	// Check the in-memory cache first (absorbs informer lag), then fall back to
+	// the persisted annotation (survives controller restarts / leadership failover).
 	epoch := walltimeWarningEpochFor(wl)
 	key := types.NamespacedName{Namespace: wl.Namespace, Name: wl.Name}
 	warned := r.walltimeWarnings.hasWarned(key, epoch)
-	if !warned && workload.ShouldEmitExpiryWarning(expiresAt.Time, warningLeadTime, now) {
-		r.emitWalltimeExpiringSoon(wl, expiresAt, remaining)
+	if !warned && hasPersistedWalltimeWarning(wl, epoch) {
 		r.walltimeWarnings.markWarned(key, epoch)
+		warned = true
+	}
+	if !warned && workload.ShouldEmitExpiryWarning(expiresAt.Time, warningLeadTime, now) {
+		if err := r.persistWalltimeWarningEpoch(ctx, wl, epoch); err != nil {
+			return 0, fmt.Errorf("persisting walltime warning epoch: %w", err)
+		}
+		r.walltimeWarnings.markWarned(key, epoch)
+		r.emitWalltimeExpiringSoon(wl, expiresAt, remaining)
 		warned = true
 	}
 
 	return workload.NextExpiryRequeueDelay(expiresAt.Time, warningLeadTime, warned, now), nil
+}
+
+// hasPersistedWalltimeWarning reports whether the Workload carries a persisted
+// deduplication marker for the given admission epoch.
+func hasPersistedWalltimeWarning(wl *kueue.Workload, epoch walltimeWarningEpoch) bool {
+	if wl == nil || epoch.admittedAt.IsZero() {
+		return false
+	}
+	return wl.Annotations[walltimeWarningEpochAnnotation] == epoch.admittedAt.UTC().Format(time.RFC3339)
+}
+
+// persistWalltimeWarningEpoch records the current admission epoch on the
+// Workload metadata once so deduplication survives controller restarts and
+// leader failovers without touching Workload.status.
+func (r *WorkloadReconciler) persistWalltimeWarningEpoch(ctx context.Context, wl *kueue.Workload, epoch walltimeWarningEpoch) error {
+	epochVal := epoch.admittedAt.UTC().Format(time.RFC3339)
+	if wl.Annotations[walltimeWarningEpochAnnotation] == epochVal {
+		return nil
+	}
+	orig := wl.DeepCopy()
+	if wl.Annotations == nil {
+		wl.Annotations = make(map[string]string, 1)
+	}
+	wl.Annotations[walltimeWarningEpochAnnotation] = epochVal
+	if err := r.client.Patch(ctx, wl, client.MergeFrom(orig)); err != nil {
+		wl.Annotations = orig.Annotations
+		return err
+	}
+	return nil
+}
+
+// clearWalltimeWarningEpoch removes any persisted warning-epoch annotation when
+// the Workload leaves the running state.
+func (r *WorkloadReconciler) clearWalltimeWarningEpoch(ctx context.Context, wl *kueue.Workload) error {
+	if _, ok := wl.Annotations[walltimeWarningEpochAnnotation]; !ok {
+		return nil
+	}
+	orig := wl.DeepCopy()
+	delete(wl.Annotations, walltimeWarningEpochAnnotation)
+	if err := r.client.Patch(ctx, wl, client.MergeFrom(orig)); err != nil {
+		wl.Annotations = orig.Annotations
+		return err
+	}
+	return nil
 }
 
 // syncWorkloadExpiresAt patches Workload.status.expiresAt using a minimal JSON
@@ -172,10 +232,14 @@ func (r *WorkloadReconciler) syncWorkloadExpiresAt(ctx context.Context, wl *kueu
 }
 
 // clearWalltimeOnNonRunning deletes runtime walltime observability (metric series
-// and deduplication epoch) and clears Workload.status.expiresAt if set.
+// and deduplication epoch) and clears Workload.status.expiresAt and any persisted
+// warning-epoch marker if set.
 func (r *WorkloadReconciler) clearWalltimeOnNonRunning(ctx context.Context, wl *kueue.Workload) error {
 	r.clearWalltimeRuntimeState(wl.Namespace, wl.Name)
-	return r.syncWorkloadExpiresAt(ctx, wl, nil)
+	if err := r.syncWorkloadExpiresAt(ctx, wl, nil); err != nil {
+		return err
+	}
+	return r.clearWalltimeWarningEpoch(ctx, wl)
 }
 
 // clearWalltimeRuntimeState deletes the Prometheus gauge series and warning
