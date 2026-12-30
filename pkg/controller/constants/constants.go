@@ -16,6 +16,10 @@ limitations under the License.
 
 package constants
 
+import (
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+)
+
 const (
 	// QueueLabel is the label key in the workload that holds the queue name.
 	QueueLabel = "kueue.x-k8s.io/queue-name"
@@ -42,4 +46,24 @@ const (
 
 	// MaxExecTimeSecondsLabel is the label key in the job that holds the maximum execution time.
 	MaxExecTimeSecondsLabel = `kueue.x-k8s.io/max-exec-time-seconds`
+
+	// WalltimeLabel is the label key on a job or workload that holds the human-readable
+	// walltime duration (e.g., "10h", "3d", "1h30m").
+	WalltimeLabel = "kueue.x-k8s.io/walltime"
+
+	// WalltimeExpiringSoon is the Kubernetes Warning Event reason emitted when an admitted
+	// workload's remaining execution time reaches the configured warningLeadTimeSeconds.
+	WalltimeExpiringSoon = "WalltimeExpiringSoon"
+
+	// PolicyConflictCondition is the status condition type set on a WalltimePolicy when
+	// multiple policies target the same object.
+	PolicyConflictCondition = kueuealpha.WalltimePolicyConditionPolicyConflict
+
+	// PolicyConflictReasonOverlappingTarget is the condition reason indicating that one or
+	// more targets matched by a WalltimePolicy overlap with another WalltimePolicy.
+	PolicyConflictReasonOverlappingTarget = kueuealpha.WalltimePolicyReasonOverlappingTarget
+
+	// PolicyConflictReasonNoConflict is the condition reason indicating that no targets
+	// matched by a WalltimePolicy overlap with another WalltimePolicy.
+	PolicyConflictReasonNoConflict = kueuealpha.WalltimePolicyReasonNoConflict
 )

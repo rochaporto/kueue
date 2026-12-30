@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 )
 
@@ -28,5 +29,32 @@ func TestFeatureGate(t *testing.T) {
 
 	if !utilfeature.DefaultFeatureGate.Enabled(PartialAdmission) {
 		t.Error("feature gate should be enabled")
+	}
+}
+
+func TestWalltimePolicyFeatureGateDefault(t *testing.T) {
+	spec, ok := defaultFeatureGates[WalltimePolicy]
+	if !ok {
+		t.Fatalf("feature gate %q is not registered in defaultFeatureGates", WalltimePolicy)
+	}
+	if spec.PreRelease != featuregate.Alpha {
+		t.Errorf("WalltimePolicy PreRelease = %q, want %q", spec.PreRelease, featuregate.Alpha)
+	}
+	if spec.Default {
+		t.Errorf("WalltimePolicy Default = %v, want false", spec.Default)
+	}
+	if Enabled(WalltimePolicy) {
+		t.Error("WalltimePolicy should be disabled by default")
+	}
+
+	t.Run("can be enabled via SetFeatureGateDuringTest", func(t *testing.T) {
+		SetFeatureGateDuringTest(t, WalltimePolicy, true)
+		if !Enabled(WalltimePolicy) {
+			t.Error("WalltimePolicy should be enabled during test override")
+		}
+	})
+
+	if Enabled(WalltimePolicy) {
+		t.Error("WalltimePolicy should return to disabled after subtest cleanup")
 	}
 }
