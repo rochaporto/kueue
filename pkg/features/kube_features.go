@@ -153,6 +153,14 @@ const (
 	// Enables WalltimePolicy CRD, hierarchical walltime defaults and ceilings,
 	// human-readable walltime duration labels, and pre-expiry observability.
 	WalltimePolicy featuregate.Feature = "WalltimePolicy"
+
+	// owner: @ricrocha
+	// alpha: v0.10
+	//
+	// Enables stateless in-flight resource-time quotas (WalltimePolicy.spec.inFlightLimit /
+	// Slurm GrpTRESRunMins) in the core scheduler admission loop and webhooks.
+	// Requires the WalltimePolicy feature gate to also be enabled.
+	InFlightResourceTimeQuotas featuregate.Feature = "InFlightResourceTimeQuotas"
 )
 
 func init() {
@@ -183,6 +191,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	AdmissionCheckValidationRules:       {Default: false, PreRelease: featuregate.Deprecated},
 	KeepQuotaForProvReqRetry:            {Default: false, PreRelease: featuregate.Deprecated},
 	WalltimePolicy:                      {Default: false, PreRelease: featuregate.Alpha},
+	InFlightResourceTimeQuotas:          {Default: false, PreRelease: featuregate.Alpha},
+}
+
+// InFlightResourceTimeQuotasEnabled reports whether both WalltimePolicy and
+// InFlightResourceTimeQuotas feature gates are enabled.
+func InFlightResourceTimeQuotasEnabled() bool {
+	return Enabled(WalltimePolicy) && Enabled(InFlightResourceTimeQuotas)
 }
 
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {

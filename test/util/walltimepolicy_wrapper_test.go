@@ -143,4 +143,26 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 			t.Errorf("ValidateWalltimePolicy(selector) unexpected errors: %v", errs)
 		}
 	})
+
+	t.Run("inFlightLimit builder methods set and replace entries cleanly", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
+		wp := MakeWalltimePolicy("inflight-policy").
+			TargetRefWithNamespace(kueuealpha.PolicyTargetKindLocalQueue, "team-ml", "h100").
+			DefaultSeconds(14400).
+			InFlightLimit(corev1.ResourceName("nvidia.com/gpu"), 7372800).
+			Obj()
+		if len(wp.Spec.InFlightLimit) != 1 || wp.Spec.InFlightLimit[0].LimitSeconds != 7372800 {
+			t.Fatalf("unexpected InFlightLimit: %+v", wp.Spec.InFlightLimit)
+		}
+		if errs := webhooks.ValidateWalltimePolicy(wp); len(errs) != 0 {
+			t.Errorf("ValidateWalltimePolicy(inFlightLimit) unexpected errors: %v", errs)
+		}
+
+		replaced := MakeWalltimePolicy("inflight-replaced").
+			InFlightLimits(kueuealpha.ResourceTimeLimit{Name: corev1.ResourceCPU, LimitSeconds: 3600}).
+			Obj()
+		if len(replaced.Spec.InFlightLimit) != 1 || replaced.Spec.InFlightLimit[0].Name != corev1.ResourceCPU {
+			t.Fatalf("unexpected replaced InFlightLimit: %+v", replaced.Spec.InFlightLimit)
+		}
+	})
 }

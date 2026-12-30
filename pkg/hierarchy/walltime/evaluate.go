@@ -38,6 +38,9 @@ const (
 	// ActionConflict identifies a PolicyConflict decision.
 	ActionConflict = "conflict"
 
+	// ActionInFlightHold identifies an in-flight resource-time quota hold decision.
+	ActionInFlightHold = "in_flight_hold"
+
 	// ReasonDefaultTime is the reason emitted when a policy default walltime is applied or audited.
 	ReasonDefaultTime = "DefaultTime"
 
@@ -54,6 +57,10 @@ const (
 
 	// ReasonPolicyConflict is the reason emitted when overlapping WalltimePolicies match the same target.
 	ReasonPolicyConflict = constants.PolicyConflictCondition
+
+	// ReasonInFlightWalltimeLimitExceeded is the reason emitted when a workload violates or cannot satisfy
+	// a WalltimePolicy spec.inFlightLimit requirement.
+	ReasonInFlightWalltimeLimitExceeded = constants.InFlightWalltimeLimitExceeded
 
 	fieldDuration       = "duration"
 	fieldGracePeriod    = "duration.gracePeriodSeconds"
@@ -118,6 +125,13 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 	}
 
 	enforceLayer, allLayer := extractLayers(effective)
+	if len(enforceLayer.inFlightLimitPolicies) > 0 {
+		res.InFlightLimitEnforced = true
+		res.InFlightLimitPolicyNames = make([]string, 0, len(enforceLayer.inFlightLimitPolicies))
+		for _, src := range enforceLayer.inFlightLimitPolicies {
+			res.InFlightLimitPolicyNames = append(res.InFlightLimitPolicyNames, src.PolicyName)
+		}
+	}
 
 	// 2. DefaultTime injection (Enforce) and non-destructive projection (Audit).
 	if input.RequestedWalltimeSeconds == nil {
@@ -307,7 +321,8 @@ func hasAnyRuleOrConflict(e EffectivePolicy) bool {
 		e.MaxSeconds != nil ||
 		e.GracePeriodSeconds != nil ||
 		e.WarningLeadTimeSeconds != nil ||
-		len(e.MaxPerJob) > 0
+		len(e.MaxPerJob) > 0 ||
+		len(e.InFlightLimitPolicies) > 0
 }
 
 func resolveOverallEnforcementMode(e EffectivePolicy) kueuealpha.EnforcementMode {
@@ -321,6 +336,11 @@ func resolveOverallEnforcementMode(e EffectivePolicy) kueuealpha.EnforcementMode
 	}
 	for _, lim := range e.MaxPerJob {
 		if sourceMode(lim.Source.EnforcementMode, e.EnforcementMode) == kueuealpha.EnforcementModeEnforce {
+			return kueuealpha.EnforcementModeEnforce
+		}
+	}
+	for _, src := range e.InFlightLimitPolicies {
+		if sourceMode(src.EnforcementMode, e.EnforcementMode) == kueuealpha.EnforcementModeEnforce {
 			return kueuealpha.EnforcementModeEnforce
 		}
 	}
@@ -357,6 +377,7 @@ func extractLayers(e EffectivePolicy) (enforceLayer, allLayer resolvedPolicyLaye
 		warningLeadTimeSeconds: normalizeDurationSource(e.WarningLeadTimeSeconds, e.EnforcementMode),
 		overridePartitionMax:   e.OverridePartitionMax,
 		maxPerJob:              normalizeMaxPerJobSources(e.MaxPerJob, e.EnforcementMode),
+		inFlightLimitPolicies:  normalizePolicySources(e.InFlightLimitPolicies, e.EnforcementMode),
 	}
 
 	if e.composed {
@@ -380,7 +401,24 @@ func extractLayers(e EffectivePolicy) (enforceLayer, allLayer resolvedPolicyLaye
 			enforceLayer.maxPerJob = append(enforceLayer.maxPerJob, lim)
 		}
 	}
+	for _, src := range allLayer.inFlightLimitPolicies {
+		if src.EnforcementMode == kueuealpha.EnforcementModeEnforce {
+			enforceLayer.inFlightLimitPolicies = append(enforceLayer.inFlightLimitPolicies, src)
+		}
+	}
 	return enforceLayer, allLayer
+}
+
+func normalizePolicySources(sources []PolicySource, fallback kueuealpha.EnforcementMode) []PolicySource {
+	if len(sources) == 0 {
+		return nil
+	}
+	out := make([]PolicySource, len(sources))
+	for i, src := range sources {
+		src.EnforcementMode = sourceMode(src.EnforcementMode, fallback)
+		out[i] = src
+	}
+	return out
 }
 
 func normalizeDurationSource(v *EffectiveDurationValue, fallback kueuealpha.EnforcementMode) *EffectiveDurationValue {

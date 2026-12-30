@@ -107,6 +107,9 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 				{Name: corev1.ResourceName("nvidia.com/gpu"), LimitSeconds: 1382400},
 				{Name: corev1.ResourceCPU, LimitSeconds: 8640000},
 			},
+			InFlightLimit: []ResourceTimeLimit{
+				{Name: corev1.ResourceName("nvidia.com/gpu"), LimitSeconds: 7372800},
+			},
 		},
 		Status: WalltimePolicyStatus{
 			Conditions: []metav1.Condition{
@@ -143,6 +146,7 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 	*copied.Spec.Duration.WarningLeadTimeSeconds = 4
 	*copied.Spec.Duration.OverridePartitionMax = PartitionMaxOverrideNever
 	copied.Spec.MaxPerJob[0].LimitSeconds = 99
+	copied.Spec.InFlightLimit[0].LimitSeconds = 42
 	copied.Status.Conditions[0].Reason = WalltimePolicyReasonNoConflict
 	*copied.Status.MatchedTargets = 0
 	copied.Status.ConflictingTargets[0] = "mutated/target"
@@ -176,6 +180,9 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 	}
 	if got := orig.Spec.MaxPerJob[0].LimitSeconds; got != 1382400 {
 		t.Errorf("orig.Spec.MaxPerJob[0].LimitSeconds mutated: got %d, want 1382400", got)
+	}
+	if got := orig.Spec.InFlightLimit[0].LimitSeconds; got != 7372800 {
+		t.Errorf("orig.Spec.InFlightLimit[0].LimitSeconds mutated: got %d, want 7372800", got)
 	}
 	if got := orig.Status.Conditions[0].Reason; got != WalltimePolicyReasonOverlappingTarget {
 		t.Errorf("orig.Status.Conditions[0].Reason mutated: got %q, want %q", got, WalltimePolicyReasonOverlappingTarget)

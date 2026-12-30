@@ -80,6 +80,13 @@ type EvaluationResult struct {
 	AuditFindings            []AuditFinding
 	EnforcementMode          string
 	DecisionOutcome          string
+	// InFlightLimitEnforced is true when at least one governing Enforce-mode
+	// WalltimePolicy configures spec.inFlightLimit, requiring a non-nil
+	// Workload.spec.maximumExecutionTimeSeconds.
+	InFlightLimitEnforced bool
+	// InFlightLimitPolicyNames lists the names of governing Enforce-mode policies
+	// that configure spec.inFlightLimit.
+	InFlightLimitPolicyNames []string
 }
 
 // HasViolations reports whether the evaluation produced any blocking policy violations.

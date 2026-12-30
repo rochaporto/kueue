@@ -79,6 +79,7 @@ type resolvedPolicyLayer struct {
 	warningLeadTimeSeconds *EffectiveDurationValue
 	overridePartitionMax   bool
 	maxPerJob              []EffectiveResourceTimeLimit
+	inFlightLimitPolicies  []PolicySource
 }
 
 // EffectivePolicy is the immutable result of composing a PolicyHierarchy across
@@ -117,6 +118,10 @@ type EffectivePolicy struct {
 	// MaxPerJob holds the tightest per-job resource-time ceiling for each
 	// configured resource across all tiers, sorted deterministically by Resource.
 	MaxPerJob []EffectiveResourceTimeLimit
+
+	// InFlightLimitPolicies lists governing policies that configure spec.inFlightLimit
+	// across the hierarchy (ordered by specificity: WPC -> LQ -> CQ -> Cohort).
+	InFlightLimitPolicies []PolicySource
 
 	// Conflicts holds defensive copies of any target-level policy conflicts.
 	Conflicts []PolicyConflict
@@ -189,6 +194,7 @@ func ResolveEffectivePolicy(h PolicyHierarchy) EffectivePolicy {
 		WarningLeadTimeSeconds: allLayer.warningLeadTimeSeconds,
 		OverridePartitionMax:   allLayer.overridePartitionMax,
 		MaxPerJob:              allLayer.maxPerJob,
+		InFlightLimitPolicies:  allLayer.inFlightLimitPolicies,
 		Conflicts:              conflicts,
 		composed:               true,
 		enforceLayer:           enforceLayer,
@@ -291,6 +297,10 @@ func composeLayer(entries []tierEntry, enforceOnly bool) resolvedPolicyLayer {
 					Source:       src,
 				}
 			}
+		}
+
+		if len(entry.policy.Spec.InFlightLimit) > 0 {
+			layer.inFlightLimitPolicies = append(layer.inFlightLimitPolicies, src)
 		}
 	}
 

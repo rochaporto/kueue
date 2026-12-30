@@ -66,4 +66,9 @@ const (
 	// PolicyConflictReasonNoConflict is the condition reason indicating that no targets
 	// matched by a WalltimePolicy overlap with another WalltimePolicy.
 	PolicyConflictReasonNoConflict = kueuealpha.WalltimePolicyReasonNoConflict
+
+	// InFlightWalltimeLimitExceeded is the QuotaReserved=False condition reason and
+	// WalltimePolicy decision metric reason emitted when a workload is held due to
+	// a WalltimePolicy spec.inFlightLimit ceiling.
+	InFlightWalltimeLimitExceeded = "InFlightWalltimeLimitExceeded"
 )

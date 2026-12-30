@@ -34,6 +34,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
@@ -170,6 +171,22 @@ func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueu
 	var allErrs field.ErrorList
 	for _, v := range res.Violations {
 		allErrs = append(allErrs, violationToFieldError(v))
+	}
+	if features.InFlightResourceTimeQuotasEnabled() && res.InFlightLimitEnforced && wl.Spec.MaximumExecutionTimeSeconds == nil {
+		policyLabel := walltimeUnknownPolicyName
+		if len(res.InFlightLimitPolicyNames) > 0 {
+			policyLabel = strings.Join(res.InFlightLimitPolicyNames, ",")
+		}
+		allErrs = append(allErrs, field.Required(
+			field.NewPath("spec", "maximumExecutionTimeSeconds"),
+			fmt.Sprintf("maximumExecutionTimeSeconds is required when Enforce WalltimePolicy (%s) configures inFlightLimit", policyLabel),
+		))
+		metrics.ReportWalltimePolicyDecision(
+			policyLabel,
+			walltimeutil.EnforcementModeEnforce,
+			walltimeMetricActionReject,
+			controllerconsts.InFlightWalltimeLimitExceeded,
+		)
 	}
 	if len(allErrs) == 0 && res.DecisionOutcome == walltimeutil.DecisionOutcomeDeny {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec"), "denied by walltime policy"))

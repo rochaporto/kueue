@@ -174,6 +174,17 @@ type WalltimePolicySpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
 	MaxPerJob []ResourceTimeLimit `json:"maxPerJob,omitempty"`
+
+	// inFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
+	// currently in-flight (QuotaReserved or Admitted) workloads in each matched target scope
+	// (Slurm GrpTRESRunMins).
+	// Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.
+	// The WalltimePolicy validating webhook requires duration.defaultSeconds when set.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	InFlightLimit []ResourceTimeLimit `json:"inFlightLimit,omitempty"`
 }
 
 // WalltimePolicyStatus defines the observed state of WalltimePolicy.
