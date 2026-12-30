@@ -76,9 +76,11 @@ func WithQueues(q InFlightQueueManager) Option {
 }
 
 // walltimePolicyPredicate filters primary WalltimePolicy watch events so
-// status-only updates never re-trigger reconciliation loops, while keeping
-// Cache and queue.Manager synchronized on Create, Update, and Delete when
-// InFlightResourceTimeQuotas is enabled.
+// status-only updates never re-trigger reconciliation loops, while acting as
+// the sole serialized writer keeping Cache and queue.Manager synchronized on
+// Create, Update, and Delete when InFlightResourceTimeQuotas is enabled.
+// Reconcile intentionally never mutates Cache so an in-flight reconcile holding
+// a pre-delete snapshot can never resurrect a deleted WalltimePolicy.
 func (r *WalltimePolicyReconciler) walltimePolicyPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {

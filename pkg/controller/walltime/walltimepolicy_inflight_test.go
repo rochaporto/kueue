@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -426,17 +427,12 @@ func TestWalltimePolicyRealCacheAndQueueUnblockOnRelaxAndDelete(t *testing.T) {
 		t.Fatalf("Heads() after policy relaxation = %v, want [wl-cand]", requeuedHeads)
 	}
 
-	// Tighten again via Reconcile path, hold workload, then Delete policy -> must unblock immediately.
+	// Tighten again via watch Update, hold workload, then Delete policy -> must unblock immediately.
 	tighter := relaxedWP.DeepCopy()
 	tighter.Spec.InFlightLimit[0].LimitSeconds = 250
-	if err := c.Create(ctx, tighter); err != nil {
-		t.Fatalf("c.Create(tighter): %v", err)
-	}
-	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tighter.Name}}); err != nil {
-		t.Fatalf("Reconcile(tighter): %v", err)
-	}
+	pred.Update(event.UpdateEvent{ObjectOld: relaxedWP, ObjectNew: tighter})
 	if cCache.NewCycleView(now).Evaluate(candidate, "cq-live", now).Allowed {
-		t.Fatalf("Evaluate() after Reconcile(tighter) = allowed, want held")
+		t.Fatalf("Evaluate() after tightening policy = allowed, want held")
 	}
 	if !qMgr.RequeueWorkload(ctx, &requeuedHeads[0], queue.RequeueReasonInFlightWalltimeLimit) {
 		t.Fatalf("RequeueWorkload() = false, want true")
@@ -449,5 +445,109 @@ func TestWalltimePolicyRealCacheAndQueueUnblockOnRelaxAndDelete(t *testing.T) {
 	afterDeleteHeads := qMgr.Heads(ctx)
 	if len(afterDeleteHeads) != 1 || afterDeleteHeads[0].Obj.Name != "wl-cand" {
 		t.Fatalf("Heads() after policy delete = %v, want [wl-cand]", afterDeleteHeads)
+	}
+}
+
+func TestInFlightReconcileDoesNotResurrectDeletedPolicy(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+	features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	rf := utiltesting.MakeResourceFlavor("default").Obj()
+	cq := utiltesting.MakeClusterQueue("cq-race").
+		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	lq := utiltesting.MakeLocalQueue("lq-race", "default").ClusterQueue("cq-race").Obj()
+	wp := makeInFlightPolicy("wp-race", kueuealpha.PolicyTargetKindClusterQueue, "", "cq-race", kueuealpha.EnforcementModeEnforce,
+		kueuealpha.ResourceTimeLimit{Name: corev1.ResourceCPU, LimitSeconds: 250})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	running := utiltesting.MakeWorkload("wl-run", "default").
+		Queue("lq-race").
+		Request(corev1.ResourceCPU, "2").
+		MaximumExecutionTimeSeconds(100).
+		ReserveQuota(utiltesting.MakeAdmission("cq-race").Assignment(corev1.ResourceCPU, "default", "2").Obj()).
+		AdmittedAt(true, now).
+		Obj()
+	candidate := utiltesting.MakeWorkload("wl-cand", "default").
+		Queue("lq-race").
+		Request(corev1.ResourceCPU, "2").
+		MaximumExecutionTimeSeconds(100).
+		Obj()
+
+	var rec *WalltimePolicyReconciler
+	var deleteOnGet func()
+	c := buildTestClient(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			err := cl.Get(ctx, key, obj, opts...)
+			if err == nil {
+				if _, isWP := obj.(*kueuealpha.WalltimePolicy); isWP && deleteOnGet != nil {
+					fn := deleteOnGet
+					deleteOnGet = nil
+					// Simulate informer Delete arriving immediately after Reconcile read the pre-delete policy.
+					fn()
+				}
+			}
+			return err
+		},
+	}, ns, rf, cq, lq, wp, candidate)
+
+	cCache := cache.New(c)
+	cCache.AddOrUpdateResourceFlavor(rf)
+	if err := cCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("AddClusterQueue: %v", err)
+	}
+	if !cCache.AddOrUpdateWorkload(running) {
+		t.Fatalf("AddOrUpdateWorkload(running) = false, want true")
+	}
+
+	qMgr := queue.NewManager(c, cCache, queue.WithInFlightMinRequeueInterval(time.Hour))
+	go qMgr.CleanUpOnContext(ctx)
+	if err := qMgr.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("qMgr.AddClusterQueue: %v", err)
+	}
+	if err := qMgr.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("qMgr.AddLocalQueue: %v", err)
+	}
+	if !qMgr.AddOrUpdateWorkload(candidate) {
+		t.Fatalf("qMgr.AddOrUpdateWorkload(candidate) = false, want true")
+	}
+
+	rec = NewReconciler(c, nil, WithCache(cCache), WithQueues(qMgr))
+	pred := rec.walltimePolicyPredicate()
+
+	// Create event installs wp into Cache -> candidate is held (200 + 200 > 250).
+	pred.Create(event.CreateEvent{Object: wp})
+	if cCache.NewCycleView(now).Evaluate(candidate, "cq-race", now).Allowed {
+		t.Fatalf("Evaluate() under active policy = allowed, want held")
+	}
+
+	heads := qMgr.Heads(ctx)
+	if len(heads) != 1 || !qMgr.RequeueWorkload(ctx, &heads[0], queue.RequeueReasonInFlightWalltimeLimit) {
+		t.Fatalf("failed to place candidate into inadmissibleWorkloads")
+	}
+
+	// Arrange for the Delete watch event (and apiserver deletion) to happen right after
+	// Reconcile's Get returns the pre-delete snapshot of wp.
+	deleteOnGet = func() {
+		_ = c.Delete(ctx, wp)
+		pred.Delete(event.DeleteEvent{Object: wp})
+	}
+
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: wp.Name}}); err != nil {
+		t.Fatalf("Reconcile() unexpected error: %v", err)
+	}
+
+	// Reconcile must NOT resurrect the deleted policy in Cache.
+	res := cCache.NewCycleView(now).Evaluate(candidate, "cq-race", now)
+	if !res.Allowed {
+		t.Fatalf("Evaluate() after concurrent Delete + in-flight Reconcile = held (%s), want allowed (stale policy resurrected)", res.Message)
+	}
+	afterDeleteHeads := qMgr.Heads(ctx)
+	if len(afterDeleteHeads) != 1 || afterDeleteHeads[0].Obj.Name != "wl-cand" {
+		t.Fatalf("Heads() after concurrent Delete = %v, want [wl-cand]", afterDeleteHeads)
 	}
 }

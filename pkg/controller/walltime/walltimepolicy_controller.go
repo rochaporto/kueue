@@ -210,11 +210,6 @@ func (r *WalltimePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	var policy kueuealpha.WalltimePolicy
 	if err := r.client.Get(ctx, req.NamespacedName, &policy); err != nil {
-		if client.IgnoreNotFound(err) == nil && features.InFlightResourceTimeQuotasEnabled() && r.cache != nil {
-			r.cache.DeleteWalltimePolicy(&kueuealpha.WalltimePolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: req.Name},
-			})
-		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -223,16 +218,7 @@ func (r *WalltimePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	log.V(2).Info("Reconciling WalltimePolicy")
 
 	if !policy.DeletionTimestamp.IsZero() {
-		if features.InFlightResourceTimeQuotasEnabled() && r.cache != nil {
-			r.cache.DeleteWalltimePolicy(&policy)
-		}
 		return ctrl.Result{}, nil
-	}
-
-	if features.InFlightResourceTimeQuotasEnabled() && r.cache != nil {
-		if err := r.cache.AddOrUpdateWalltimePolicy(&policy); err != nil {
-			log.Error(err, "Failed to sync WalltimePolicy to cache during reconcile")
-		}
 	}
 
 	targetKind, hasTarget, err := policyTargetKind(&policy)
