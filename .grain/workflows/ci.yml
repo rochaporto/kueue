@@ -1,0 +1,45 @@
+name: Kueue CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Format, Vet & Build
+    timeout-minutes: 15
+    steps:
+      - name: Check Go formatting
+        run: |
+          set -euo pipefail
+          out=$(gofmt -l $(find . -name '*.go' -not -path './vendor/*'))
+          if [ -n "$out" ]; then
+            echo "Unformatted Go files:"
+            echo "$out"
+            exit 1
+          fi
+      - name: Run go vet
+        run: go vet ./...
+      - name: Build Kueue manager
+        run: make build
+
+  unit:
+    name: Unit Tests
+    timeout-minutes: 25
+    steps:
+      - name: Run Go unit tests with race detector
+        run: |
+          set -euo pipefail
+          pkgs=$(go list ./... | grep -v '/test/')
+          go test -race $pkgs
+
+  integration-walltime:
+    name: Walltime envtest Integration Tests
+    timeout-minutes: 20
+    steps:
+      - name: Run WalltimePolicy and webhook envtest suites (offline)
+        run: |
+          set -euo pipefail
+          export KUBEBUILDER_ASSETS=/usr/local/kubebuilder/bin
+          ls -la "$KUBEBUILDER_ASSETS"
+          go test -v -race -count=1 ./test/integration/walltimepolicy/... ./test/integration/walltimewebhooks/...
