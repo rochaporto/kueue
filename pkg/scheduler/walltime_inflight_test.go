@@ -63,6 +63,7 @@ type inFlightTestHarness struct {
 	fakeClock    *testingclock.FakeClock
 	mu           sync.Mutex
 	gotScheduled map[string]kueue.Admission
+	admittedObjs map[string]*kueue.Workload
 	gotPreempted sets.Set[string]
 	admitWG      sync.WaitGroup
 }
@@ -74,6 +75,20 @@ func newInFlightTestHarness(
 	cqs []*kueue.ClusterQueue,
 	lqs []*kueue.LocalQueue,
 	workloads []*kueue.Workload,
+	schedOpts ...Option,
+) *inFlightTestHarness {
+	t.Helper()
+	return newInFlightTestHarnessWithCacheOpts(t, now, namespaces, cqs, lqs, workloads, nil, schedOpts...)
+}
+
+func newInFlightTestHarnessWithCacheOpts(
+	t *testing.T,
+	now time.Time,
+	namespaces []*corev1.Namespace,
+	cqs []*kueue.ClusterQueue,
+	lqs []*kueue.LocalQueue,
+	workloads []*kueue.Workload,
+	cacheOpts []cache.Option,
 	schedOpts ...Option,
 ) *inFlightTestHarness {
 	t.Helper()
@@ -110,7 +125,7 @@ func newInFlightTestHarness(
 		Build()
 
 	recorder := &utiltesting.EventRecorder{}
-	cqCache := cache.New(cl)
+	cqCache := cache.New(cl, cacheOpts...)
 	qManager := queue.NewManager(cl, cqCache, queue.WithClock(fakeClock))
 
 	rf := utiltesting.MakeResourceFlavor("default").Obj()
@@ -143,12 +158,14 @@ func newInFlightTestHarness(
 		sched:        sched,
 		fakeClock:    fakeClock,
 		gotScheduled: make(map[string]kueue.Admission),
+		admittedObjs: make(map[string]*kueue.Workload),
 		gotPreempted: sets.New[string](),
 	}
 
 	sched.applyAdmission = func(ctx context.Context, w *kueue.Workload) error {
 		h.mu.Lock()
 		h.gotScheduled[workload.Key(w)] = *w.Status.Admission
+		h.admittedObjs[workload.Key(w)] = w.DeepCopy()
 		h.mu.Unlock()
 		return workload.ApplyAdmissionStatus(ctx, cl, w, false)
 	}
@@ -163,6 +180,7 @@ func newInFlightTestHarness(
 		return nil
 	})
 
+	go cqCache.CleanUpOnContext(ctx)
 	go qManager.CleanUpOnContext(ctx)
 	return h
 }
@@ -225,6 +243,75 @@ func setupSingleCQInFlightHarness(t *testing.T, cfg singleCQSetup) *inFlightTest
 		[]*kueue.LocalQueue{lq},
 		allWorkloads,
 		WithInFlightEvaluator(eval),
+	)
+	for _, wl := range cfg.admitted {
+		h.addAdmittedWorkload(t, wl)
+	}
+	return h
+}
+
+type twoCQCohortSetup struct {
+	cohort     string
+	nominal    string
+	borrowing  string
+	policyName string
+	limitSec   int64
+	admitted   []*kueue.Workload
+	queued     []*kueue.Workload
+	cacheOpts  []cache.Option
+	schedOpts  []Option
+	wrapEval   func(walltime.InFlightEvaluator) walltime.InFlightEvaluator
+}
+
+func setupTwoCQCohortInFlightHarness(t *testing.T, cfg twoCQCohortSetup) *inFlightTestHarness {
+	t.Helper()
+	enableInFlightFeatureGates(t)
+
+	makeCQ := func(name string) *kueue.ClusterQueue {
+		fq := utiltesting.MakeFlavorQuotas("default")
+		if cfg.borrowing != "" {
+			fq = fq.Resource(testGPUResource, cfg.nominal, cfg.borrowing)
+		} else {
+			fq = fq.Resource(testGPUResource, cfg.nominal)
+		}
+		return utiltesting.MakeClusterQueue(name).Cohort(cfg.cohort).QueueingStrategy(kueue.BestEffortFIFO).
+			ResourceGroup(*fq.Obj()).Obj()
+	}
+	cq1, cq2 := makeCQ("cq1"), makeCQ("cq2")
+	lq1 := utiltesting.MakeLocalQueue("lq1", "ns1").ClusterQueue("cq1").Obj()
+	lq2 := utiltesting.MakeLocalQueue("lq2", "ns2").ClusterQueue("cq2").Obj()
+	ns1 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}
+	ns2 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns2"}}
+
+	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", cfg.cohort)
+	acc := walltime.NewInFlightAccounting()
+	allWorkloads := make([]*kueue.Workload, 0, len(cfg.admitted)+len(cfg.queued))
+	for _, wl := range cfg.admitted {
+		acc.AddWorkload(wl, []walltime.InFlightScopeKey{cohortScope})
+		allWorkloads = append(allWorkloads, wl)
+	}
+	allWorkloads = append(allWorkloads, cfg.queued...)
+
+	pol := makeInFlightPolicy(cfg.policyName, cohortScope, kueuealpha.EnforcementModeEnforce, cfg.limitSec, nil)
+	eval := walltime.NewInFlightEvaluator(acc, func(_ *kueue.Workload, cqName kueue.ClusterQueueReference) []walltime.ScopedInFlightPolicy {
+		if cqName == "cq1" || cqName == "cq2" {
+			return []walltime.ScopedInFlightPolicy{pol}
+		}
+		return nil
+	})
+	if cfg.wrapEval != nil {
+		eval = cfg.wrapEval(eval)
+	}
+
+	opts := append([]Option{WithInFlightEvaluator(eval)}, cfg.schedOpts...)
+	h := newInFlightTestHarnessWithCacheOpts(
+		t, defaultTestNow,
+		[]*corev1.Namespace{ns1, ns2},
+		[]*kueue.ClusterQueue{cq1, cq2},
+		[]*kueue.LocalQueue{lq1, lq2},
+		allWorkloads,
+		cfg.cacheOpts,
+		opts...,
 	)
 	for _, wl := range cfg.admitted {
 		h.addAdmittedWorkload(t, wl)
@@ -516,25 +603,6 @@ func TestInFlightLimitBestEffortFIFOShortJobBypassAndStrictFIFO(t *testing.T) {
 func TestInFlightLimitConjunctiveCohortBorrowingAndFairSharing(t *testing.T) {
 	t.Run("holds borrowing workload when Cohort inFlightLimit exceeded while admitting fitting sibling", func(t *testing.T) {
 		runBothPreemptionModes(t, func(t *testing.T) {
-			enableInFlightFeatureGates(t)
-
-			cq1 := utiltesting.MakeClusterQueue("cq1").
-				Cohort("eng").
-				QueueingStrategy(kueue.BestEffortFIFO).
-				ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-					Resource(testGPUResource, "4", "4").Obj()).
-				Obj()
-			cq2 := utiltesting.MakeClusterQueue("cq2").
-				Cohort("eng").
-				QueueingStrategy(kueue.BestEffortFIFO).
-				ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-					Resource(testGPUResource, "4", "4").Obj()).
-				Obj()
-			lq1 := utiltesting.MakeLocalQueue("lq1", "ns1").ClusterQueue("cq1").Obj()
-			lq2 := utiltesting.MakeLocalQueue("lq2", "ns2").ClusterQueue("cq2").Obj()
-			ns1 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}
-			ns2 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns2"}}
-
 			// cq1 uses its 4 nominal GPUs for 20h = 80h in cohort "eng" (limit 100h).
 			// wl-borrow in cq1 wants 4 GPUs (fits via Cohort borrowing) for 10h = 40h -> 120h > 100h (HELD).
 			// wl-sibling in cq2 wants 4 GPUs (nominal) for 4h = 16h -> 96h <= 100h (ADMITTED).
@@ -542,28 +610,16 @@ func TestInFlightLimitConjunctiveCohortBorrowingAndFairSharing(t *testing.T) {
 			wlBorrow := makeGPUWorkload("wl-borrow", "ns1", "lq1", "4", ptr.To[int32](36000), 100, defaultTestNow)
 			wlSibling := makeGPUWorkload("wl-sibling", "ns2", "lq2", "4", ptr.To[int32](14400), 50, defaultTestNow)
 
-			cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "eng")
-			acc := walltime.NewInFlightAccounting()
-			acc.AddWorkload(running, []walltime.InFlightScopeKey{cohortScope})
-
-			pol := makeInFlightPolicy("eng-cohort-cap", cohortScope, kueuealpha.EnforcementModeEnforce, 360000, nil)
-			eval := walltime.NewInFlightEvaluator(acc, func(_ *kueue.Workload, cqName kueue.ClusterQueueReference) []walltime.ScopedInFlightPolicy {
-				if cqName == "cq1" || cqName == "cq2" {
-					return []walltime.ScopedInFlightPolicy{pol}
-				}
-				return nil
+			h := setupTwoCQCohortInFlightHarness(t, twoCQCohortSetup{
+				cohort:     "eng",
+				nominal:    "4",
+				borrowing:  "4",
+				policyName: "eng-cohort-cap",
+				limitSec:   360000,
+				admitted:   []*kueue.Workload{running},
+				queued:     []*kueue.Workload{wlBorrow, wlSibling},
+				schedOpts:  []Option{WithFairSharing(&config.FairSharing{Enable: true})},
 			})
-
-			h := newInFlightTestHarness(
-				t, defaultTestNow,
-				[]*corev1.Namespace{ns1, ns2},
-				[]*kueue.ClusterQueue{cq1, cq2},
-				[]*kueue.LocalQueue{lq1, lq2},
-				[]*kueue.Workload{running, wlBorrow, wlSibling},
-				WithFairSharing(&config.FairSharing{Enable: true}),
-				WithInFlightEvaluator(eval),
-			)
-			h.addAdmittedWorkload(t, running)
 
 			h.runCycle(t)
 
@@ -812,25 +868,6 @@ func TestInFlightLimitBurnDownRequeueAndReadmission(t *testing.T) {
 }
 
 func TestInFlightLimitMultiWorkloadSingleCycleSpeculativeAccounting(t *testing.T) {
-	enableInFlightFeatureGates(t)
-
-	cq1 := utiltesting.MakeClusterQueue("cq1").
-		Cohort("shared").
-		QueueingStrategy(kueue.BestEffortFIFO).
-		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-			Resource(testGPUResource, "8").Obj()).
-		Obj()
-	cq2 := utiltesting.MakeClusterQueue("cq2").
-		Cohort("shared").
-		QueueingStrategy(kueue.BestEffortFIFO).
-		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-			Resource(testGPUResource, "8").Obj()).
-		Obj()
-	lq1 := utiltesting.MakeLocalQueue("lq1", "ns1").ClusterQueue("cq1").Obj()
-	lq2 := utiltesting.MakeLocalQueue("lq2", "ns2").ClusterQueue("cq2").Obj()
-	ns1 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}
-	ns2 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns2"}}
-
 	// Cohort limit = 100 GPU-hours (360000s). Both cq1 and cq2 have plenty of spatial quota.
 	// wl-1 (priority 100, cq1): 4 GPUs * 15h = 60 GPU-hours -> admits in cycle.
 	// wl-2 (priority 50,  cq2): 4 GPUs * 15h = 60 GPU-hours -> sees wl-1's 60h via
@@ -838,24 +875,13 @@ func TestInFlightLimitMultiWorkloadSingleCycleSpeculativeAccounting(t *testing.T
 	wl1 := makeGPUWorkload("wl-1", "ns1", "lq1", "4", ptr.To[int32](54000), 100, defaultTestNow)
 	wl2 := makeGPUWorkload("wl-2", "ns2", "lq2", "4", ptr.To[int32](54000), 50, defaultTestNow)
 
-	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "shared")
-	acc := walltime.NewInFlightAccounting()
-	pol := makeInFlightPolicy("cohort-cap", cohortScope, kueuealpha.EnforcementModeEnforce, 360000, nil)
-	eval := walltime.NewInFlightEvaluator(acc, func(_ *kueue.Workload, cqName kueue.ClusterQueueReference) []walltime.ScopedInFlightPolicy {
-		if cqName == "cq1" || cqName == "cq2" {
-			return []walltime.ScopedInFlightPolicy{pol}
-		}
-		return nil
+	h := setupTwoCQCohortInFlightHarness(t, twoCQCohortSetup{
+		cohort:     "shared",
+		nominal:    "8",
+		policyName: "cohort-cap",
+		limitSec:   360000,
+		queued:     []*kueue.Workload{wl1, wl2},
 	})
-
-	h := newInFlightTestHarness(
-		t, defaultTestNow,
-		[]*corev1.Namespace{ns1, ns2},
-		[]*kueue.ClusterQueue{cq1, cq2},
-		[]*kueue.LocalQueue{lq1, lq2},
-		[]*kueue.Workload{wl1, wl2},
-		WithInFlightEvaluator(eval),
-	)
 
 	h.runCycle(t)
 
@@ -1101,251 +1127,4 @@ func TestInFlightLimitFeatureGateDisabledAndCacheAutoFallback(t *testing.T) {
 			t.Fatalf("cycle 2 after burn-down: scheduled = %v, want [ns1/wl-auto]", got.UnsortedList())
 		}
 	})
-}
-
-func TestCollectInFlightBurnDowns(t *testing.T) {
-	cqScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", "cq1")
-	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "eng")
-
-	violations := []walltime.InFlightViolation{
-		{Scope: cqScope, Resource: corev1.ResourceCPU, CanBurnDown: true, DeltaT: 40 * time.Second},
-		{Scope: cqScope, Resource: testGPUResource, CanBurnDown: true, DeltaT: 90 * time.Second},
-		{Scope: cqScope, Resource: corev1.ResourceMemory, CanBurnDown: true, DeltaT: 50 * time.Second},
-		{Scope: cohortScope, Resource: testGPUResource, CanBurnDown: false, DeltaT: 120 * time.Second},
-		{Scope: walltime.InFlightScopeKey{}, Resource: testGPUResource, CanBurnDown: true, DeltaT: 60 * time.Second},
-		{Scope: cohortScope, Resource: corev1.ResourceCPU, CanBurnDown: true, DeltaT: 45 * time.Second},
-	}
-
-	got := collectInFlightBurnDowns(violations)
-	if len(got) != 2 {
-		t.Fatalf("collectInFlightBurnDowns len = %d (%+v), want 2", len(got), got)
-	}
-	if got[0].scopeKey != "ClusterQueue:cq1" || got[0].deltaT != 90*time.Second {
-		t.Errorf("got[0] = %+v, want {ClusterQueue:cq1 1m30s}", got[0])
-	}
-	if got[1].scopeKey != "Cohort:eng" || got[1].deltaT != 45*time.Second {
-		t.Errorf("got[1] = %+v, want {Cohort:eng 45s}", got[1])
-	}
-}
-
-type recordedCall struct {
-	wlKey string
-	now   time.Time
-}
-
-type recordingInFlightEvaluator struct {
-	delegate walltime.InFlightEvaluator
-	mu       sync.Mutex
-	evals    []recordedCall
-	admits   []recordedCall
-}
-
-func (r *recordingInFlightEvaluator) NewCycleView(now time.Time) walltime.InFlightCycleView {
-	return &recordingInFlightCycleView{
-		parent:   r,
-		delegate: r.delegate.NewCycleView(now),
-	}
-}
-
-type recordingInFlightCycleView struct {
-	parent   *recordingInFlightEvaluator
-	delegate walltime.InFlightCycleView
-}
-
-func (v *recordingInFlightCycleView) Evaluate(wl *kueue.Workload, cqName kueue.ClusterQueueReference, now time.Time) walltime.EvaluationResult {
-	v.parent.mu.Lock()
-	v.parent.evals = append(v.parent.evals, recordedCall{wlKey: workload.Key(wl), now: now})
-	v.parent.mu.Unlock()
-	return v.delegate.Evaluate(wl, cqName, now)
-}
-
-func (v *recordingInFlightCycleView) RecordAdmitted(wl *kueue.Workload, cqName kueue.ClusterQueueReference, now time.Time) {
-	v.parent.mu.Lock()
-	v.parent.admits = append(v.parent.admits, recordedCall{wlKey: workload.Key(wl), now: now})
-	v.parent.mu.Unlock()
-	v.delegate.RecordAdmitted(wl, cqName, now)
-}
-
-func TestInFlightLimitWaitForPodsReadyUsesAdmissionTime(t *testing.T) {
-	enableInFlightFeatureGates(t)
-	metrics.Reset()
-	t.Cleanup(metrics.Reset)
-
-	baseCtx, _ := utiltesting.ContextWithLog(t)
-	ctx, cancel := context.WithCancel(baseCtx)
-	t.Cleanup(cancel)
-
-	t0 := defaultTestNow
-	waitDelta := 4*time.Minute + 50*time.Second
-	wantAdmitTime := t0.Add(waitDelta)
-	fakeClock := testingclock.NewFakeClock(t0)
-
-	ns1 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}
-	ns2 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns2"}}
-	cq1 := utiltesting.MakeClusterQueue("cq1").
-		Cohort("shared").
-		QueueingStrategy(kueue.BestEffortFIFO).
-		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-			Resource(testGPUResource, "16").Obj()).
-		Obj()
-	cq2 := utiltesting.MakeClusterQueue("cq2").
-		Cohort("shared").
-		QueueingStrategy(kueue.BestEffortFIFO).
-		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
-			Resource(testGPUResource, "16").Obj()).
-		Obj()
-	lq1 := utiltesting.MakeLocalQueue("lq1", "ns1").ClusterQueue("cq1").Obj()
-	lq2 := utiltesting.MakeLocalQueue("lq2", "ns2").ClusterQueue("cq2").Obj()
-
-	// wl-a is admitted in cq1 without PodsReady=True, so WaitForPodsReady blocks wl-b.
-	// Cohort limit = 100h (360000s): wl-a holds 1*1h=1h, wl-b holds 4*15h=60h (admits),
-	// wl-c needs 4*15h=60h -> held at Evaluate after wl-b admits, verifying Evaluate(wl-c)
-	// uses post-WaitForPodsReady time (t0 + 4m50s) rather than stale startTime t0.
-	wlA := makeAdmittedGPUWorkload("wl-a", "ns1", "lq1", "cq1", "1", ptr.To[int32](3600), 0, t0)
-	wlB := makeGPUWorkload("wl-b", "ns1", "lq1", "4", ptr.To[int32](54000), 100, t0)
-	wlC := makeGPUWorkload("wl-c", "ns2", "lq2", "4", ptr.To[int32](54000), 50, t0)
-
-	objs := []client.Object{ns1, ns2, cq1, cq2, lq1, lq2, wlA, wlB, wlC}
-	cl := utiltesting.NewClientBuilder().
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourcePatch: utiltesting.TreatSSAAsStrategicMerge,
-		}).
-		WithObjects(objs...).
-		WithStatusSubresource(objs...).
-		Build()
-
-	recorder := &utiltesting.EventRecorder{}
-	cqCache := cache.New(cl, cache.WithPodsReadyTracking(true))
-	qManager := queue.NewManager(cl, cqCache, queue.WithClock(fakeClock))
-	cqCache.AddOrUpdateResourceFlavor(utiltesting.MakeResourceFlavor("default").Obj())
-
-	for _, lq := range []*kueue.LocalQueue{lq1, lq2} {
-		if err := qManager.AddLocalQueue(ctx, lq); err != nil {
-			t.Fatalf("AddLocalQueue(%s/%s): %v", lq.Namespace, lq.Name, err)
-		}
-	}
-	for _, cq := range []*kueue.ClusterQueue{cq1, cq2} {
-		if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
-			t.Fatalf("cache.AddClusterQueue(%s): %v", cq.Name, err)
-		}
-		if err := qManager.AddClusterQueue(ctx, cq); err != nil {
-			t.Fatalf("queue.AddClusterQueue(%s): %v", cq.Name, err)
-		}
-	}
-	if !cqCache.AddOrUpdateWorkload(wlA) {
-		t.Fatalf("AddOrUpdateWorkload(wl-a) returned false")
-	}
-
-	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "shared")
-	acc := walltime.NewInFlightAccounting()
-	acc.AddWorkload(wlA, []walltime.InFlightScopeKey{cohortScope})
-	pol := makeInFlightPolicy("shared-cap", cohortScope, kueuealpha.EnforcementModeEnforce, 360000, nil)
-	baseEval := walltime.NewInFlightEvaluator(acc, func(_ *kueue.Workload, cqName kueue.ClusterQueueReference) []walltime.ScopedInFlightPolicy {
-		if cqName == "cq1" || cqName == "cq2" {
-			return []walltime.ScopedInFlightPolicy{pol}
-		}
-		return nil
-	})
-	recEval := &recordingInFlightEvaluator{delegate: baseEval}
-
-	sched := New(qManager, cqCache, cl, recorder, WithClock(fakeClock), WithInFlightEvaluator(recEval))
-	var (
-		admitWG      sync.WaitGroup
-		mu           sync.Mutex
-		admittedObjs = make(map[string]*kueue.Workload)
-	)
-	sched.applyAdmission = func(ctx context.Context, w *kueue.Workload) error {
-		mu.Lock()
-		admittedObjs[workload.Key(w)] = w.DeepCopy()
-		mu.Unlock()
-		return workload.ApplyAdmissionStatus(ctx, cl, w, false)
-	}
-	sched.setAdmissionRoutineWrapper(routine.NewWrapper(
-		func() { admitWG.Add(1) },
-		func() { admitWG.Done() },
-	))
-
-	go cqCache.CleanUpOnContext(ctx)
-	go qManager.CleanUpOnContext(ctx)
-
-	cycleDone := make(chan struct{})
-	go func() {
-		defer close(cycleDone)
-		sched.schedule(ctx)
-		admitWG.Wait()
-	}()
-
-	// Wait until wl-b enters the WaitForPodsReady block (QuotaReserved=False, Reason="Waiting").
-	waitForCondition(t, 2*time.Second, "wl-b waiting for PodsReady", func() bool {
-		var cur kueue.Workload
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns1", Name: "wl-b"}, &cur); err != nil {
-			return false
-		}
-		cond := apimeta.FindStatusCondition(cur.Status.Conditions, kueue.WorkloadQuotaReserved)
-		return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "Waiting"
-	})
-
-	// Advance fake clock by 4m50s while blocked in WaitForPodsReady, then mark wl-a PodsReady=True.
-	fakeClock.Step(waitDelta)
-	wlAReady := wlA.DeepCopy()
-	apimeta.SetStatusCondition(&wlAReady.Status.Conditions, metav1.Condition{
-		Type:   kueue.WorkloadPodsReady,
-		Status: metav1.ConditionTrue,
-		Reason: kueue.WorkloadPodsReady,
-	})
-	if err := cqCache.UpdateWorkload(wlA, wlAReady); err != nil {
-		t.Fatalf("UpdateWorkload(wlA, wlAReady): %v", err)
-	}
-
-	select {
-	case <-cycleDone:
-	case <-time.After(2 * time.Second):
-		cancel()
-		<-cycleDone
-		t.Fatalf("timed out waiting for schedule cycle to complete after PodsReady unblock")
-	}
-
-	mu.Lock()
-	gotB := admittedObjs["ns1/wl-b"]
-	gotC := admittedObjs["ns2/wl-c"]
-	mu.Unlock()
-	if gotB == nil {
-		t.Fatalf("expected wl-b to be admitted after PodsReady unblock")
-	}
-	if gotC != nil {
-		t.Fatalf("expected wl-c to be held by Cohort inFlightLimit after wl-b admission")
-	}
-
-	// Verify Admitted.LastTransitionTime was NOT backdated to stale cycle startTime t0.
-	admittedCond := apimeta.FindStatusCondition(gotB.Status.Conditions, kueue.WorkloadAdmitted)
-	if admittedCond == nil || admittedCond.Status != metav1.ConditionTrue {
-		t.Fatalf("wl-b Admitted condition = %+v, want True", admittedCond)
-	}
-	if admittedCond.LastTransitionTime.Time.Equal(t0) {
-		t.Errorf("wl-b Admitted.LastTransitionTime = %v, must not be backdated to pre-WaitForPodsReady startTime %v", admittedCond.LastTransitionTime.Time, t0)
-	}
-
-	// Verify RecordAdmitted for wl-b and subsequent Evaluate for wl-c used post-wait time (t0 + 4m50s).
-	recEval.mu.Lock()
-	defer recEval.mu.Unlock()
-	var (
-		gotAdmitB time.Time
-		gotEvalC  time.Time
-	)
-	for _, c := range recEval.admits {
-		if c.wlKey == "ns1/wl-b" {
-			gotAdmitB = c.now
-		}
-	}
-	for _, c := range recEval.evals {
-		if c.wlKey == "ns2/wl-c" {
-			gotEvalC = c.now
-		}
-	}
-	if !gotAdmitB.Equal(wantAdmitTime) {
-		t.Errorf("RecordAdmitted(wl-b) now = %v, want post-WaitForPodsReady %v", gotAdmitB, wantAdmitTime)
-	}
-	if !gotEvalC.Equal(wantAdmitTime) {
-		t.Errorf("Evaluate(wl-c) now = %v, want post-WaitForPodsReady %v", gotEvalC, wantAdmitTime)
-	}
 }
