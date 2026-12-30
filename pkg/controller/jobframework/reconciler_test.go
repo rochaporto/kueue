@@ -27,15 +27,22 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
+	"sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 
 	_ "sigs.k8s.io/kueue/pkg/controller/jobs"
 
@@ -122,6 +129,7 @@ func TestProcessOptions(t *testing.T) {
 				}),
 				WithLabelKeysToCopy([]string{"toCopyKey"}),
 				WithClock(t, fakeClock),
+				WithWalltimeEvaluator(walltimeutil.NoopEvaluator{}),
 			},
 			wantOpts: Options{
 				ManageJobsWithoutQueueName: true,
@@ -132,8 +140,9 @@ func TestProcessOptions(t *testing.T) {
 						PodSelector: &metav1.LabelSelector{},
 					},
 				},
-				LabelKeysToCopy: []string{"toCopyKey"},
-				Clock:           fakeClock,
+				LabelKeysToCopy:   []string{"toCopyKey"},
+				Clock:             fakeClock,
+				WalltimeEvaluator: walltimeutil.NoopEvaluator{},
 			},
 		},
 		"a single option is passed": {
@@ -167,5 +176,70 @@ func TestProcessOptions(t *testing.T) {
 				t.Errorf("Unexpected error from ProcessOptions (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestMaximumExecutionTimeSecondsAndReconcilerPropagation(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+
+	// Job with only kueue.x-k8s.io/walltime (e.g. created under Audit mode without mutating max-exec-time-seconds).
+	rawJob := makeBasicJob(map[string]string{
+		constants.QueueLabel:    "h100-training",
+		constants.WalltimeLabel: "3d",
+	})
+	rawJob.UID = types.UID("job-uid-1")
+	gj := newWalltimeFakeJob(rawJob)
+
+	gotSec := MaximumExecutionTimeSeconds(gj)
+	if gotSec == nil || *gotSec != 259200 {
+		t.Fatalf("MaximumExecutionTimeSeconds() = %v; want 259200", gotSec)
+	}
+
+	// Verify JobReconciler propagates MaximumExecutionTimeSeconds onto the created Workload.
+	ownerKey := GetOwnerKey(gj.GVK())
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(rawJob).
+		WithIndex(&kueue.Workload{}, ownerKey, func(o client.Object) []string {
+			owner := metav1.GetControllerOf(o)
+			if owner == nil {
+				return nil
+			}
+			return []string{owner.Name}
+		}).
+		Build()
+
+	reconciler := NewReconciler(cl, record.NewFakeRecorder(10))
+	_, err := reconciler.ReconcileGenericJob(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: rawJob.Name, Namespace: rawJob.Namespace},
+	}, newWalltimeFakeJob(&batchv1.Job{}))
+	if err != nil {
+		t.Fatalf("ReconcileGenericJob() unexpected error: %v", err)
+	}
+
+	var wlList kueue.WorkloadList
+	if err := cl.List(context.Background(), &wlList, client.InNamespace(rawJob.Namespace)); err != nil {
+		t.Fatalf("List workloads: %v", err)
+	}
+	if len(wlList.Items) != 1 {
+		t.Fatalf("created workloads count = %d; want 1", len(wlList.Items))
+	}
+	gotWlMaxExec := wlList.Items[0].Spec.MaximumExecutionTimeSeconds
+	if gotWlMaxExec == nil || *gotWlMaxExec != 259200 {
+		t.Errorf("Workload.Spec.MaximumExecutionTimeSeconds = %v; want 259200", gotWlMaxExec)
+	}
+
+	// Verify a suspended job originally translated by Default (walltime=1h -> max-exec=3600)
+	// and later patched to walltime=2h derives 7200s from walltime rather than the stale max-exec.
+	translatedJob := makeBasicJob(map[string]string{
+		constants.QueueLabel:    "h100-training",
+		constants.WalltimeLabel: "1h",
+	})
+	translatedGJ := newWalltimeFakeJob(translatedJob)
+	if err := ApplyDefaultWalltime(context.Background(), translatedGJ, nil); err != nil {
+		t.Fatalf("ApplyDefaultWalltime() unexpected error: %v", err)
+	}
+	translatedJob.Labels[constants.WalltimeLabel] = "2h"
+	if gotUpdated := MaximumExecutionTimeSeconds(translatedGJ); gotUpdated == nil || *gotUpdated != 7200 {
+		t.Errorf("MaximumExecutionTimeSeconds() after walltime-only update = %v; want 7200", gotUpdated)
 	}
 }
