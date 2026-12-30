@@ -237,6 +237,7 @@ rules:
       - clusterqueues/status
       - localqueues/status
       - multikueueclusters/status
+      - walltimepolicies/status
       - workloads/status
     verbs:
       - get
@@ -249,6 +250,7 @@ rules:
       - multikueueconfigs
       - provisioningrequestconfigs
       - topologies
+      - walltimepolicies
       - workloadpriorityclasses
     verbs:
       - get
