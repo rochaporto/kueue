@@ -27,6 +27,8 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -41,6 +43,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/cache"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/queue"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -73,6 +76,8 @@ type Scheduler struct {
 	preemptor               *preemption.Preemptor
 	workloadOrdering        workload.Ordering
 	fairSharing             config.FairSharing
+	clock                   clock.Clock
+	inFlightEval            walltime.InFlightEvaluator
 
 	// attemptCount identifies the number of scheduling attempt in logs, from the last restart.
 	attemptCount int64
@@ -84,6 +89,8 @@ type Scheduler struct {
 type options struct {
 	podsReadyRequeuingTimestamp config.RequeuingTimestamp
 	fairSharing                 config.FairSharing
+	clock                       clock.Clock
+	inFlightEval                walltime.InFlightEvaluator
 }
 
 // Option configures the reconciler.
@@ -91,6 +98,7 @@ type Option func(*options)
 
 var defaultOptions = options{
 	podsReadyRequeuingTimestamp: config.EvictionTimestamp,
+	clock:                       realClock,
 }
 
 // WithPodsReadyRequeuingTimestamp sets the timestamp that is used for ordering
@@ -114,6 +122,10 @@ func New(queues *queue.Manager, cache *cache.Cache, cl client.Client, recorder r
 	for _, opt := range opts {
 		opt(&options)
 	}
+	clk := options.clock
+	if clk == nil {
+		clk = realClock
+	}
 	wo := workload.Ordering{
 		PodsReadyRequeuingTimestamp: options.podsReadyRequeuingTimestamp,
 	}
@@ -123,9 +135,16 @@ func New(queues *queue.Manager, cache *cache.Cache, cl client.Client, recorder r
 		cache:                   cache,
 		client:                  cl,
 		recorder:                recorder,
-		preemptor:               preemption.New(cl, wo, recorder, options.fairSharing, realClock),
+		preemptor:               preemption.New(cl, wo, recorder, options.fairSharing, clk),
 		admissionRoutineWrapper: routine.DefaultWrapper,
 		workloadOrdering:        wo,
+		clock:                   clk,
+		inFlightEval:            options.inFlightEval,
+	}
+	if s.inFlightEval == nil && s.cache != nil {
+		if eval, ok := any(s.cache).(walltime.InFlightEvaluator); ok {
+			s.inFlightEval = eval
+		}
 	}
 	s.applyAdmission = s.applyAdmissionWithSSA
 	return s
@@ -206,7 +225,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	if len(headWorkloads) == 0 {
 		return wait.KeepGoing
 	}
-	startTime := time.Now()
+	startTime := s.clock.Now()
 
 	// 2. Take a snapshot of the cache.
 	snapshot, err := s.cache.Snapshot(ctx)
@@ -231,6 +250,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	// This is because there can be other workloads deeper in a clusterQueue whose
 	// head got admitted that should be scheduled in the cohort before the heads
 	// of other clusterQueues.
+	inFlightView := s.newInFlightCycleView(startTime)
 	cycleCohortsUsage := cohortsUsage{}
 	cycleCohortsSkipPreemption := sets.New[string]()
 	preemptedWorkloads := sets.New[string]()
@@ -245,6 +265,15 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 		cq := snapshot.ClusterQueues[e.ClusterQueue]
 		log := log.WithValues("workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", e.ClusterQueue))
 		ctx := ctrl.LoggerInto(ctx, log)
+
+		var inFlightRes walltime.EvaluationResult
+		if inFlightView != nil {
+			inFlightRes = inFlightView.Evaluate(e.Obj, kueue.ClusterQueueReference(e.ClusterQueue), startTime)
+			if !inFlightRes.Allowed {
+				s.handleInFlightHold(log, e, inFlightRes)
+				continue
+			}
+		}
 
 		if features.Enabled(features.MultiplePreemptions) {
 			if mode == flavorassigner.Preempt && len(e.preemptionTargets) == 0 {
@@ -322,7 +351,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 			// If WaitForPodsReady is enabled and WaitForPodsReady.BlockAdmission is true
 			// Block admission until all currently admitted workloads are in
 			// PodsReady condition if the waitForPodsReady is enabled
-			workload.UnsetQuotaReservationWithCondition(e.Obj, "Waiting", "waiting for all admitted workloads to be in PodsReady condition", time.Now())
+			workload.UnsetQuotaReservationWithCondition(e.Obj, "Waiting", "waiting for all admitted workloads to be in PodsReady condition", s.clock.Now())
 			if err := workload.ApplyAdmissionStatus(ctx, s.client, e.Obj, false); err != nil {
 				log.Error(err, "Could not update Workload status")
 			}
@@ -330,8 +359,10 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 			log.V(5).Info("Finished waiting for all admitted workloads to be in the PodsReady condition")
 		}
 		e.status = nominated
-		if err := s.admit(ctx, e, cq); err != nil {
+		if err := s.admit(ctx, e, cq, inFlightView, startTime); err != nil {
 			e.inadmissibleMsg = fmt.Sprintf("Failed to admit workload: %v", err)
+		} else if len(inFlightRes.AuditViolations) > 0 {
+			s.recordInFlightAuditViolations(log, inFlightRes.AuditViolations)
 		}
 		if cq.HasParent() {
 			cycleCohortsSkipPreemption.Insert(cq.Parent().Name)
@@ -349,7 +380,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 		}
 	}
 	reportSkippedPreemptions(skippedPreemptions)
-	metrics.AdmissionAttempt(result, time.Since(startTime))
+	metrics.AdmissionAttempt(result, s.clock.Since(startTime))
 	if result != metrics.AdmissionResultSuccess {
 		return wait.SlowDown
 	}
@@ -378,9 +409,11 @@ type entry struct {
 	dominantResourceName  corev1.ResourceName
 	assignment            flavorassigner.Assignment
 	status                entryStatus
+	inadmissibleReason    string
 	inadmissibleMsg       string
 	requeueReason         queue.RequeueReason
 	preemptionTargets     []*preemption.Target
+	inFlightBurnDowns     []inFlightBurnDownSchedule
 }
 
 // netUsage returns how much capacity this entry will require from the ClusterQueue/Cohort.
@@ -575,7 +608,7 @@ func (s *Scheduler) validateLimitRange(ctx context.Context, wi *workload.Info) e
 // admit sets the admitting clusterQueue and flavors into the workload of
 // the entry, and asynchronously updates the object in the apiserver after
 // assuming it in the cache.
-func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueSnapshot) error {
+func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueSnapshot, inFlightView walltime.InFlightCycleView, now time.Time) error {
 	log := ctrl.LoggerFrom(ctx)
 	newWorkload := e.Obj.DeepCopy()
 	admission := &kueue.Admission{
@@ -586,10 +619,17 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueS
 	workload.SetQuotaReservation(newWorkload, admission)
 	if workload.HasAllChecks(newWorkload, workload.AdmissionChecksForWorkload(log, newWorkload, cq.AdmissionChecks)) {
 		// sync Admitted, ignore the result since an API update is always done.
-		_ = workload.SyncAdmittedCondition(newWorkload, time.Now())
+		if workload.SyncAdmittedCondition(newWorkload, now) {
+			if cond := apimeta.FindStatusCondition(newWorkload.Status.Conditions, kueue.WorkloadAdmitted); cond != nil {
+				cond.LastTransitionTime = metav1.NewTime(now)
+			}
+		}
 	}
 	if err := s.cache.AssumeWorkload(newWorkload); err != nil {
 		return err
+	}
+	if inFlightView != nil {
+		inFlightView.RecordAdmitted(newWorkload, kueue.ClusterQueueReference(e.ClusterQueue), now)
 	}
 	e.status = assumed
 	log.V(2).Info("Workload assumed in the cache")
@@ -686,17 +726,24 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 	}
 	added := s.queues.RequeueWorkload(ctx, &e.Info, e.requeueReason)
 	log.V(2).Info("Workload re-queued", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", e.ClusterQueue), "queue", klog.KRef(e.Obj.Namespace, e.Obj.Spec.QueueName), "requeueReason", e.requeueReason, "added", added, "status", e.status)
+	if added {
+		s.scheduleInFlightBurnDowns(&e)
+	}
 
 	if e.status == notNominated || e.status == skipped {
+		reason := e.inadmissibleReason
+		if reason == "" {
+			reason = "Pending"
+		}
 		patch := workload.BaseSSAWorkload(e.Obj)
 		workload.AdmissionStatusPatch(e.Obj, patch, true)
-		reservationIsChanged := workload.UnsetQuotaReservationWithCondition(patch, "Pending", e.inadmissibleMsg, time.Now())
+		reservationIsChanged := workload.UnsetQuotaReservationWithCondition(patch, reason, e.inadmissibleMsg, s.clock.Now())
 		resourceRequestsIsChanged := workload.PropagateResourceRequests(patch, &e.Info)
 		if reservationIsChanged || resourceRequestsIsChanged {
 			if err := workload.ApplyAdmissionStatusPatch(ctx, s.client, patch); err != nil {
 				log.Error(err, "Could not update Workload status")
 			}
 		}
-		s.recorder.Eventf(e.Obj, corev1.EventTypeWarning, "Pending", api.TruncateEventMessage(e.inadmissibleMsg))
+		s.recorder.Eventf(e.Obj, corev1.EventTypeWarning, reason, api.TruncateEventMessage(e.inadmissibleMsg))
 	}
 }
