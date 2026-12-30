@@ -300,18 +300,28 @@ func (m *Manager) UpdateLocalQueue(q *kueue.LocalQueue) error {
 }
 
 func (m *Manager) DeleteLocalQueue(q *kueue.LocalQueue) {
-	m.Lock()
-	defer m.Unlock()
-	key := Key(q)
-	qImpl := m.localQueues[key]
-	if qImpl == nil {
-		return
+	var cqToCancel kueue.ClusterQueueReference
+	func() {
+		m.Lock()
+		defer m.Unlock()
+		key := Key(q)
+		qImpl := m.localQueues[key]
+		if qImpl == nil {
+			return
+		}
+		cq := m.hm.ClusterQueues[qImpl.ClusterQueue]
+		if cq != nil {
+			hadInadmissible := cq.PendingInadmissible() > 0
+			cq.DeleteFromLocalQueue(qImpl)
+			if hadInadmissible && cq.PendingInadmissible() == 0 {
+				cqToCancel = kueue.ClusterQueueReference(qImpl.ClusterQueue)
+			}
+		}
+		delete(m.localQueues, key)
+	}()
+	if cqToCancel != "" {
+		m.CancelInFlightBurnDownForClusterQueue(cqToCancel)
 	}
-	cq := m.hm.ClusterQueues[qImpl.ClusterQueue]
-	if cq != nil {
-		cq.DeleteFromLocalQueue(qImpl)
-	}
-	delete(m.localQueues, key)
 }
 
 func (m *Manager) PendingWorkloads(q *kueue.LocalQueue) (int32, error) {
@@ -420,7 +430,7 @@ func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reas
 }
 
 func (m *Manager) DeleteWorkload(w *kueue.Workload) {
-	var cqsToCancel sets.Set[kueue.ClusterQueueReference]
+	var cqToCancel kueue.ClusterQueueReference
 	func() {
 		m.Lock()
 		defer m.Unlock()
@@ -430,13 +440,18 @@ func (m *Manager) DeleteWorkload(w *kueue.Workload) {
 		if q != nil {
 			cq = m.hm.ClusterQueues[q.ClusterQueue]
 		}
+		hadInadmissible := cq != nil && cq.PendingInadmissible() > 0
 		m.deleteWorkloadFromQueueAndClusterQueue(w, qKey)
-		if isWorkloadCompletedOrEvicted(w) || workload.HasQuotaReservation(w) || w.Status.Admission != nil || (cq != nil && cq.PendingInadmissible() == 0) {
-			cqsToCancel = m.clusterQueuesForWorkloadsLocked(w)
+		// Only cancel burn-down timers here if removing this workload left the
+		// ClusterQueue with zero inadmissible workloads to wake. Quota-holding
+		// deletions/completions/evictions wake and cancel via
+		// QueueAssociatedInadmissibleWorkloadsAfter.
+		if hadInadmissible && cq.PendingInadmissible() == 0 {
+			cqToCancel = kueue.ClusterQueueReference(q.ClusterQueue)
 		}
 	}()
-	for cqName := range cqsToCancel {
-		m.CancelInFlightBurnDownForClusterQueue(cqName)
+	if cqToCancel != "" {
+		m.CancelInFlightBurnDownForClusterQueue(cqToCancel)
 	}
 }
 
@@ -468,14 +483,14 @@ func (m *Manager) QueueAssociatedInadmissibleWorkloadsAfter(ctx context.Context,
 			action()
 		}
 
-		q := m.localQueues[workload.QueueKey(w)]
-		if q == nil {
-			cqsToCancel = m.clusterQueuesForWorkloadsLocked(w)
-			return
+		var cq *ClusterQueue
+		if q := m.localQueues[workload.QueueKey(w)]; q != nil {
+			cq = m.hm.ClusterQueues[q.ClusterQueue]
 		}
-		cq := m.hm.ClusterQueues[q.ClusterQueue]
+		if cq == nil && w.Status.Admission != nil && w.Status.Admission.ClusterQueue != "" {
+			cq = m.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
+		}
 		if cq == nil {
-			cqsToCancel = m.clusterQueuesForWorkloadsLocked(w)
 			return
 		}
 
@@ -571,22 +586,30 @@ func requeueWorkloadsCohortSubtree(ctx context.Context, m *Manager, cohort *coho
 // it didn't exist. Returns whether the queue existed.
 func (m *Manager) UpdateWorkload(oldW, w *kueue.Workload) bool {
 	var (
-		updated     bool
-		cqsToCancel sets.Set[kueue.ClusterQueueReference]
+		updated    bool
+		cqToCancel kueue.ClusterQueueReference
 	)
 	func() {
 		m.Lock()
 		defer m.Unlock()
 		if oldW.Spec.QueueName != w.Spec.QueueName {
-			m.deleteWorkloadFromQueueAndClusterQueue(w, workload.QueueKey(oldW))
-		}
-		if isWorkloadCompletedOrEvicted(w) {
-			cqsToCancel = m.clusterQueuesForWorkloadsLocked(oldW, w)
+			oldQKey := workload.QueueKey(oldW)
+			var oldCQ *ClusterQueue
+			var oldCQName string
+			if oldQ := m.localQueues[oldQKey]; oldQ != nil {
+				oldCQName = oldQ.ClusterQueue
+				oldCQ = m.hm.ClusterQueues[oldCQName]
+			}
+			hadInadmissible := oldCQ != nil && oldCQ.PendingInadmissible() > 0
+			m.deleteWorkloadFromQueueAndClusterQueue(w, oldQKey)
+			if hadInadmissible && oldCQ.PendingInadmissible() == 0 {
+				cqToCancel = kueue.ClusterQueueReference(oldCQName)
+			}
 		}
 		updated = m.AddOrUpdateWorkloadWithoutLock(w)
 	}()
-	for cqName := range cqsToCancel {
-		m.CancelInFlightBurnDownForClusterQueue(cqName)
+	if cqToCancel != "" {
+		m.CancelInFlightBurnDownForClusterQueue(cqToCancel)
 	}
 	return updated
 }
@@ -620,38 +643,15 @@ func (m *Manager) CancelInFlightBurnDown(scopeKey string) {
 	m.burnDown.cancelScope(scopeKey)
 }
 
-func isWorkloadCompletedOrEvicted(w *kueue.Workload) bool {
-	if w == nil {
-		return false
-	}
-	return workload.IsFinished(w) || workload.IsEvicted(w) || !workload.IsActive(w)
-}
-
-func (m *Manager) clusterQueuesForWorkloadsLocked(workloads ...*kueue.Workload) sets.Set[kueue.ClusterQueueReference] {
-	cqs := sets.New[kueue.ClusterQueueReference]()
-	for _, w := range workloads {
-		if w == nil {
-			continue
-		}
-		if q := m.localQueues[workload.QueueKey(w)]; q != nil && q.ClusterQueue != "" {
-			cqs.Insert(kueue.ClusterQueueReference(q.ClusterQueue))
-		}
-		if w.Status.Admission != nil && w.Status.Admission.ClusterQueue != "" {
-			cqs.Insert(w.Status.Admission.ClusterQueue)
-		}
-	}
-	return cqs
-}
-
 func (m *Manager) collectRequeueClusterQueuesLocked(cq *ClusterQueue) sets.Set[kueue.ClusterQueueReference] {
-	cqs := sets.New(kueue.ClusterQueueReference(cq.GetName()))
 	if !cq.HasParent() {
-		return cqs
+		return sets.New(kueue.ClusterQueueReference(cq.GetName()))
 	}
 	parent := cq.Parent()
 	if m.hm.CycleChecker.HasCycle(parent) {
-		return cqs
+		return nil
 	}
+	cqs := sets.New[kueue.ClusterQueueReference]()
 	collectCohortClusterQueuesLocked(parent.getRootUnsafe(), cqs)
 	return cqs
 }

@@ -685,16 +685,15 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 		}
 	})
 
-	t.Run("DeleteWorkload on completed, evicted, or admitted workload cancels pending timers early", func(t *testing.T) {
+	t.Run("DeleteWorkload of non-blocking pending, deactivated, or previously-evicted workload preserves timer", func(t *testing.T) {
 		cases := map[string]func() *kueue.Workload{
-			"finished workload": func() *kueue.Workload {
-				return utiltesting.MakeWorkload("running-wl", defaultNamespace).
+			"pending short-bypass workload": func() *kueue.Workload {
+				return utiltesting.MakeWorkload("other-wl", defaultNamespace).
 					Queue("lq1").
-					Finished().
 					Obj()
 			},
-			"evicted workload": func() *kueue.Workload {
-				return utiltesting.MakeWorkload("running-wl", defaultNamespace).
+			"previously-evicted pending workload": func() *kueue.Workload {
+				return utiltesting.MakeWorkload("other-wl", defaultNamespace).
 					Queue("lq1").
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadEvicted,
@@ -703,14 +702,8 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 					}).
 					Obj()
 			},
-			"admitted workload": func() *kueue.Workload {
-				return utiltesting.MakeWorkload("running-wl", defaultNamespace).
-					Queue("lq1").
-					ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
-					Obj()
-			},
-			"deactivated workload": func() *kueue.Workload {
-				return utiltesting.MakeWorkload("running-wl", defaultNamespace).
+			"deactivated pending workload": func() *kueue.Workload {
+				return utiltesting.MakeWorkload("other-wl", defaultNamespace).
 					Queue("lq1").
 					Active(false).
 					Obj()
@@ -725,85 +718,42 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 				cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
 				lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
 				blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
+				otherWl := makeWL()
 
-				mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{blockedWl})
+				mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+					[]*kueue.ClusterQueue{cq},
+					[]*kueue.LocalQueue{lq},
+					[]*kueue.Workload{blockedWl, otherWl},
+				)
 				markInadmissible(t, mgr, blockedWl)
+				mgr.AddOrUpdateWorkload(otherWl)
+				mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
 
-				mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 90*time.Second)
+				mgr.DeleteWorkload(otherWl)
+
 				if !fakeClock.HasWaiters() {
-					t.Fatalf("expected active waiter before DeleteWorkload")
+					t.Fatalf("timer was prematurely cancelled on DeleteWorkload(%s), stranding blocked-wl", name)
+				}
+				if got := mgr.burnDown.pendingScopeCount(); got != 1 {
+					t.Fatalf("pendingScopeCount = %d, want 1", got)
 				}
 
-				mgr.DeleteWorkload(makeWL())
-
-				if fakeClock.HasWaiters() {
-					t.Fatalf("fakeClock still has waiters after DeleteWorkload(%s)", name)
-				}
-				if got := mgr.burnDown.pendingScopeCount(); got != 0 {
-					t.Fatalf("pendingScopeCount = %d, want 0", got)
-				}
-				waitForCondition(t, 2*time.Second, "worker to stop after DeleteWorkload cancel", func() bool {
-					return !mgr.burnDown.isRunning()
+				fakeClock.Step(60 * time.Second)
+				waitForCondition(t, 2*time.Second, "blocked-wl to wake at 60s", func() bool {
+					dump := mgr.Dump()
+					return len(dump["cq1"]) == 1 && dump["cq1"][0] == "default/blocked-wl"
 				})
 			})
 		}
 	})
 
-	t.Run("DeleteWorkload of pending short-bypass job preserves timer while blocked job remains inadmissible", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
-		shortWl := utiltesting.MakeWorkload("short-wl", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
-			[]*kueue.ClusterQueue{cq},
-			[]*kueue.LocalQueue{lq},
-			[]*kueue.Workload{blockedWl, shortWl},
-		)
-		markInadmissible(t, mgr, blockedWl)
-		mgr.AddOrUpdateWorkload(shortWl)
-		mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
-
-		// Simulates WorkloadReconciler removing old pending workload upon admission of shortWl.
-		mgr.DeleteWorkload(shortWl)
-
-		if !fakeClock.HasWaiters() {
-			t.Fatalf("timer was prematurely cancelled when pending short-bypass job was deleted")
-		}
-		if got := mgr.burnDown.pendingScopeCount(); got != 1 {
-			t.Fatalf("pendingScopeCount = %d, want 1", got)
-		}
-
-		// Advancing to 60s must still wake blockedWl.
-		fakeClock.Step(60 * time.Second)
-		waitForCondition(t, 2*time.Second, "blocked-wl to wake at 60s", func() bool {
-			dump := mgr.Dump()
-			return len(dump["cq1"]) == 1 && dump["cq1"][0] == "default/blocked-wl"
-		})
-	})
-
-	t.Run("UpdateWorkload to finished or evicted cancels pending timers early", func(t *testing.T) {
+	t.Run("UpdateWorkload on pending previously-evicted or deactivated workload preserves timer", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			update func(*kueue.Workload) *kueue.Workload
 		}{
 			{
-				name: "finished",
-				update: func(old *kueue.Workload) *kueue.Workload {
-					cp := old.DeepCopy()
-					cp.Status.Conditions = append(cp.Status.Conditions, metav1.Condition{
-						Type:   kueue.WorkloadFinished,
-						Status: metav1.ConditionTrue,
-						Reason: "Succeeded",
-					})
-					return cp
-				},
-			},
-			{
-				name: "evicted",
+				name: "previously preempted pending workload status update",
 				update: func(old *kueue.Workload) *kueue.Workload {
 					cp := old.DeepCopy()
 					cp.Status.Conditions = append(cp.Status.Conditions, metav1.Condition{
@@ -811,6 +761,15 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 						Status: metav1.ConditionTrue,
 						Reason: kueue.WorkloadEvictedByPreemption,
 					})
+					return cp
+				},
+			},
+			{
+				name: "deactivated pending workload update",
+				update: func(old *kueue.Workload) *kueue.Workload {
+					cp := old.DeepCopy()
+					active := false
+					cp.Spec.Active = &active
 					return cp
 				},
 			},
@@ -822,21 +781,143 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 				cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
 				lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
 				blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
-				oldWl := utiltesting.MakeWorkload("wl-update", defaultNamespace).Queue("lq1").Obj()
+				otherWl := utiltesting.MakeWorkload("other-pending", defaultNamespace).Queue("lq1").Obj()
 
-				mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{blockedWl})
+				mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+					[]*kueue.ClusterQueue{cq},
+					[]*kueue.LocalQueue{lq},
+					[]*kueue.Workload{blockedWl, otherWl},
+				)
 				markInadmissible(t, mgr, blockedWl)
 				mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 60*time.Second)
 
-				mgr.UpdateWorkload(oldWl, tc.update(oldWl))
+				mgr.UpdateWorkload(otherWl, tc.update(otherWl))
+
+				if !fakeClock.HasWaiters() {
+					t.Fatalf("timer was prematurely cancelled on UpdateWorkload(%s), stranding blocked-wl", tc.name)
+				}
+				if got := mgr.burnDown.pendingScopeCount(); got != 1 {
+					t.Fatalf("pendingScopeCount = %d, want 1", got)
+				}
+
+				fakeClock.Step(60 * time.Second)
+				waitForCondition(t, 2*time.Second, "blocked-wl to wake at 60s", func() bool {
+					dump := mgr.Dump()
+					for _, key := range dump["cq1"] {
+						if key == "default/blocked-wl" {
+							return true
+						}
+					}
+					return false
+				})
+			})
+		}
+	})
+
+	t.Run("QueueAssociatedInadmissibleWorkloadsAfter cancels timers on completion and eviction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			makeWL func() *kueue.Workload
+		}{
+			{
+				name: "finished admitted workload",
+				makeWL: func() *kueue.Workload {
+					return utiltesting.MakeWorkload("done-wl", defaultNamespace).
+						Queue("lq1").
+						ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
+						Finished().
+						Obj()
+				},
+			},
+			{
+				name: "evicted admitted workload",
+				makeWL: func() *kueue.Workload {
+					return utiltesting.MakeWorkload("evicted-wl", defaultNamespace).
+						Queue("lq1").
+						ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
+						Condition(metav1.Condition{
+							Type:   kueue.WorkloadEvicted,
+							Status: metav1.ConditionTrue,
+							Reason: kueue.WorkloadEvictedByPreemption,
+						}).
+						Obj()
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+				fakeClock := testingclock.NewFakeClock(base)
+
+				cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+				lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+				blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
+
+				mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+					[]*kueue.ClusterQueue{cq},
+					[]*kueue.LocalQueue{lq},
+					[]*kueue.Workload{blockedWl},
+				)
+				markInadmissible(t, mgr, blockedWl)
+				mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 90*time.Second)
+
+				mgr.QueueAssociatedInadmissibleWorkloadsAfter(context.Background(), tc.makeWL(), nil)
 
 				if fakeClock.HasWaiters() {
-					t.Fatalf("fakeClock still has waiters after UpdateWorkload(%s)", tc.name)
+					t.Fatalf("fakeClock still has waiters after QueueAssociatedInadmissibleWorkloadsAfter(%s)", tc.name)
 				}
 				if got := mgr.burnDown.pendingScopeCount(); got != 0 {
 					t.Fatalf("pendingScopeCount = %d, want 0", got)
 				}
+				waitForCondition(t, 2*time.Second, "worker to stop after cancel", func() bool {
+					return !mgr.burnDown.isRunning()
+				})
+				dump := mgr.Dump()
+				if len(dump["cq1"]) != 1 || dump["cq1"][0] != "default/blocked-wl" {
+					t.Fatalf("expected blocked-wl to be requeued immediately, got Dump() = %v", dump)
+				}
 			})
+		}
+	})
+
+	t.Run("QueueAssociatedInadmissibleWorkloadsAfter resolves CQ from Admission when LocalQueue was deleted", func(t *testing.T) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		fakeClock := testingclock.NewFakeClock(base)
+
+		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+		lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq1").Obj()
+		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq2").Obj()
+		finishedWl := utiltesting.MakeWorkload("done-wl", defaultNamespace).
+			Queue("lq1").
+			ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
+			Finished().
+			Obj()
+
+		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+			[]*kueue.ClusterQueue{cq},
+			[]*kueue.LocalQueue{lq1, lq2},
+			[]*kueue.Workload{blockedWl},
+		)
+		markInadmissible(t, mgr, blockedWl)
+		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 90*time.Second)
+
+		// Delete lq1 before finishedWl completes; blockedWl in sibling lq2 must still be requeued when cancelling timer.
+		mgr.DeleteLocalQueue(lq1)
+		if !fakeClock.HasWaiters() {
+			t.Fatalf("deleting unrelated lq1 should not cancel cq1 timer while blocked-wl in lq2 remains inadmissible")
+		}
+
+		mgr.QueueAssociatedInadmissibleWorkloadsAfter(context.Background(), finishedWl, nil)
+
+		if fakeClock.HasWaiters() {
+			t.Fatalf("fakeClock still has waiters after QueueAssociatedInadmissibleWorkloadsAfter")
+		}
+		if got := mgr.burnDown.pendingScopeCount(); got != 0 {
+			t.Fatalf("pendingScopeCount = %d, want 0", got)
+		}
+		dump := mgr.Dump()
+		if len(dump["cq1"]) != 1 || dump["cq1"][0] != "default/blocked-wl" {
+			t.Fatalf("expected blocked-wl in sibling lq2 to be requeued immediately, got Dump() = %v", dump)
 		}
 	})
 
@@ -885,6 +966,98 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 		dump := mgr.Dump()
 		if len(dump["cq1"]) != 1 || len(dump["cq2"]) != 1 {
 			t.Fatalf("expected both cohort CQs to be requeued immediately, got Dump() = %v", dump)
+		}
+	})
+
+	t.Run("QueueAssociatedInadmissibleWorkloadsAfter preserves timer on cohort cycle", func(t *testing.T) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		fakeClock := testingclock.NewFakeClock(base)
+
+		cq1 := utiltesting.MakeClusterQueue("cq1").Cohort("alpha").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+		wl1 := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
+		finishedWl := utiltesting.MakeWorkload("done-wl", defaultNamespace).
+			Queue("lq1").
+			ReserveQuota(utiltesting.MakeAdmission("cq1").Obj()).
+			Finished().
+			Obj()
+
+		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+			[]*kueue.ClusterQueue{cq1},
+			[]*kueue.LocalQueue{lq1},
+			[]*kueue.Workload{wl1},
+		)
+		ctx := context.Background()
+		mgr.AddOrUpdateCohort(ctx, &kueuealpha.Cohort{
+			ObjectMeta: metav1.ObjectMeta{Name: "alpha"},
+			Spec:       kueuealpha.CohortSpec{Parent: "beta"},
+		})
+		mgr.AddOrUpdateCohort(ctx, &kueuealpha.Cohort{
+			ObjectMeta: metav1.ObjectMeta{Name: "beta"},
+			Spec:       kueuealpha.CohortSpec{Parent: "alpha"},
+		})
+		markInadmissible(t, mgr, wl1)
+		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 90*time.Second)
+
+		mgr.QueueAssociatedInadmissibleWorkloadsAfter(ctx, finishedWl, nil)
+
+		if !fakeClock.HasWaiters() {
+			t.Fatalf("timer was cancelled despite cohort cycle aborting requeue")
+		}
+		if got := mgr.burnDown.pendingScopeCount(); got != 1 {
+			t.Fatalf("pendingScopeCount = %d, want 1", got)
+		}
+	})
+
+	t.Run("DeleteLocalQueue removing last inadmissible workload cancels orphaned timer", func(t *testing.T) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		fakeClock := testingclock.NewFakeClock(base)
+
+		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
+
+		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{blockedWl})
+		markInadmissible(t, mgr, blockedWl)
+		mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
+
+		mgr.DeleteLocalQueue(lq)
+
+		if fakeClock.HasWaiters() {
+			t.Fatalf("fakeClock still has waiters after DeleteLocalQueue removed last inadmissible workload")
+		}
+		if got := mgr.burnDown.pendingScopeCount(); got != 0 {
+			t.Fatalf("pendingScopeCount = %d, want 0", got)
+		}
+	})
+
+	t.Run("UpdateWorkload moving last inadmissible workload to another CQ cancels orphaned timer on old CQ", func(t *testing.T) {
+		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		fakeClock := testingclock.NewFakeClock(base)
+
+		cq1 := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		cq2 := utiltesting.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+		lq1 := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+		lq2 := utiltesting.MakeLocalQueue("lq2", defaultNamespace).ClusterQueue("cq2").Obj()
+		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
+
+		mgr, _, _ := setupBurnDownTestManager(t, fakeClock,
+			[]*kueue.ClusterQueue{cq1, cq2},
+			[]*kueue.LocalQueue{lq1, lq2},
+			[]*kueue.Workload{blockedWl},
+		)
+		markInadmissible(t, mgr, blockedWl)
+		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 60*time.Second)
+
+		movedWl := blockedWl.DeepCopy()
+		movedWl.Spec.QueueName = "lq2"
+		mgr.UpdateWorkload(blockedWl, movedWl)
+
+		if fakeClock.HasWaiters() {
+			t.Fatalf("fakeClock still has waiters on cq1 after last inadmissible workload moved to cq2")
+		}
+		if got := mgr.burnDown.pendingScopeCount(); got != 0 {
+			t.Fatalf("pendingScopeCount = %d, want 0", got)
 		}
 	})
 
