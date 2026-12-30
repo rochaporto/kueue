@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework/webhook"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 const (
@@ -70,20 +71,29 @@ type PodWebhook struct {
 	manageJobsWithoutQueueName bool
 	namespaceSelector          *metav1.LabelSelector
 	podSelector                *metav1.LabelSelector
+	walltimeEvaluator          walltimeutil.Evaluator
+}
+
+func newPodWebhook(c client.Client, opts ...jobframework.Option) (*PodWebhook, error) {
+	options := jobframework.ProcessOptions(opts...)
+	podOpts, err := getPodOptions(options.IntegrationOptions)
+	if err != nil {
+		return nil, err
+	}
+	return &PodWebhook{
+		client:                     c,
+		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
+		namespaceSelector:          podOpts.NamespaceSelector,
+		podSelector:                podOpts.PodSelector,
+		walltimeEvaluator:          options.WalltimeEvaluator,
+	}, nil
 }
 
 // SetupWebhook configures the webhook for pods.
 func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
-	options := jobframework.ProcessOptions(opts...)
-	podOpts, err := getPodOptions(options.IntegrationOptions)
+	wh, err := newPodWebhook(mgr.GetClient(), opts...)
 	if err != nil {
 		return err
-	}
-	wh := &PodWebhook{
-		client:                     mgr.GetClient(),
-		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
-		namespaceSelector:          podOpts.NamespaceSelector,
-		podSelector:                podOpts.PodSelector,
 	}
 	obj := &corev1.Pod{}
 	return webhook.WebhookManagedBy(mgr).
@@ -195,6 +205,10 @@ func (w *PodWebhook) Default(ctx context.Context, obj runtime.Object) error {
 				return err
 			}
 		}
+
+		if err := jobframework.ApplyDefaultWalltime(ctx, pod, w.walltimeEvaluator); err != nil {
+			return err
+		}
 	}
 
 	// copy back to the object
@@ -220,6 +234,10 @@ func (w *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ad
 		warnings = append(warnings, warn)
 	}
 
+	walltimeWarns, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, pod, w.walltimeEvaluator)
+	warnings = append(warnings, walltimeWarns...)
+	allErrs = append(allErrs, walltimeErrs...)
+
 	return warnings, allErrs.ToAggregate()
 }
 
@@ -240,6 +258,10 @@ func (w *PodWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.
 	if warn := warningForPodManagedLabel(newPod); warn != "" {
 		warnings = append(warnings, warn)
 	}
+
+	walltimeWarns, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, oldPod, newPod, w.walltimeEvaluator)
+	warnings = append(warnings, walltimeWarns...)
+	allErrs = append(allErrs, walltimeErrs...)
 
 	return warnings, allErrs.ToAggregate()
 }

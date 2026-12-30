@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/queue"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 var (
@@ -51,17 +52,23 @@ type JobWebhook struct {
 	kubeServerVersion          *kubeversion.ServerVersionFetcher
 	queues                     *queue.Manager
 	cache                      *cache.Cache
+	walltimeEvaluator          walltimeutil.Evaluator
 }
 
-// SetupWebhook configures the webhook for batchJob.
-func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
+func newJobWebhook(opts ...jobframework.Option) *JobWebhook {
 	options := jobframework.ProcessOptions(opts...)
-	wh := &JobWebhook{
+	return &JobWebhook{
 		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
 		kubeServerVersion:          options.KubeServerVersion,
 		queues:                     options.Queues,
 		cache:                      options.Cache,
+		walltimeEvaluator:          options.WalltimeEvaluator,
 	}
+}
+
+// SetupWebhook configures the webhook for batchJob.
+func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
+	wh := newJobWebhook(opts...)
 	obj := &batchv1.Job{}
 	return webhook.WebhookManagedBy(mgr).
 		For(obj).
@@ -81,6 +88,9 @@ func (w *JobWebhook) Default(ctx context.Context, obj runtime.Object) error {
 	log.V(5).Info("Applying defaults", "job", klog.KObj(job))
 
 	jobframework.ApplyDefaultForSuspend(job, w.manageJobsWithoutQueueName)
+	if err := jobframework.ApplyDefaultWalltime(ctx, job, w.walltimeEvaluator); err != nil {
+		return err
+	}
 
 	if canDefaultManagedBy(job.Spec.ManagedBy) {
 		localQueueName, found := job.Labels[constants.QueueLabel]
@@ -118,7 +128,10 @@ func (w *JobWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ad
 	job := fromObject(obj)
 	log := ctrl.LoggerFrom(ctx).WithName("job-webhook")
 	log.V(5).Info("Validating create", "job", klog.KObj(job))
-	return nil, w.validateCreate(job).ToAggregate()
+	allErrs := w.validateCreate(job)
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, job, w.walltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 func (w *JobWebhook) validateCreate(job *Job) field.ErrorList {
@@ -174,7 +187,10 @@ func (w *JobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.
 	newJob := fromObject(newObj)
 	log := ctrl.LoggerFrom(ctx).WithName("job-webhook")
 	log.V(5).Info("Validating update", "job", klog.KObj(newJob))
-	return nil, w.validateUpdate(oldJob, newJob).ToAggregate()
+	allErrs := w.validateUpdate(oldJob, newJob)
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, oldJob, newJob, w.walltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 func (w *JobWebhook) validateUpdate(oldJob, newJob *Job) field.ErrorList {

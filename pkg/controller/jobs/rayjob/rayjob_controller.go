@@ -103,6 +103,9 @@ func (j *RayJob) PodLabelSelector() string {
 }
 
 func (j *RayJob) PodSets() []kueue.PodSet {
+	if j.Spec.RayClusterSpec == nil {
+		return nil
+	}
 	// len = workerGroups + head
 	podSets := make([]kueue.PodSet, len(j.Spec.RayClusterSpec.WorkerGroupSpecs)+1)
 
