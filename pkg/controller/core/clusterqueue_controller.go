@@ -312,11 +312,12 @@ func (r *ClusterQueueReconciler) Update(e event.UpdateEvent) bool {
 	}
 	defer r.notifyWatchers(oldCq, newCq)
 	specUpdated := !equality.Semantic.DeepEqual(oldCq.Spec, newCq.Spec)
+	labelsUpdated := features.InFlightResourceTimeQuotasEnabled() && !equality.Semantic.DeepEqual(oldCq.Labels, newCq.Labels)
 
 	if err := r.cache.UpdateClusterQueue(newCq); err != nil {
 		log.Error(err, "Failed to update clusterQueue in cache")
 	}
-	if err := r.qManager.UpdateClusterQueue(context.Background(), newCq, specUpdated); err != nil {
+	if err := r.qManager.UpdateClusterQueue(context.Background(), newCq, specUpdated || labelsUpdated); err != nil {
 		log.Error(err, "Failed to update clusterQueue in queue manager")
 	}
 

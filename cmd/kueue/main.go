@@ -293,7 +293,7 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, cCache *cache.Cache
 	}
 
 	if features.Enabled(features.WalltimePolicy) {
-		if err := setupWalltimePolicyController(mgr); err != nil {
+		if err := setupWalltimePolicyController(mgr, cCache, queues); err != nil {
 			setupLog.Error(err, "Could not setup WalltimePolicy controller")
 			os.Exit(1)
 		}
@@ -321,16 +321,24 @@ func newWalltimeWiring(mgr ctrl.Manager) (*hierarchywalltime.Resolver, []core.Op
 		[]webhooks.WorkloadWebhookOption{webhooks.WithWalltimeEvaluator(resolver)}
 }
 
-func setupWalltimePolicyController(mgr ctrl.Manager) error {
+func setupWalltimePolicyController(mgr ctrl.Manager, cCache *cache.Cache, queues *queue.Manager) error {
 	if !features.Enabled(features.WalltimePolicy) {
 		return nil
 	}
 	if mgr == nil {
 		return errors.New("manager must not be nil")
 	}
+	var opts []walltimecontroller.Option
+	if cCache != nil {
+		opts = append(opts, walltimecontroller.WithCache(cCache))
+	}
+	if queues != nil {
+		opts = append(opts, walltimecontroller.WithQueues(queues))
+	}
 	wpRec := walltimecontroller.NewReconciler(
 		mgr.GetClient(),
 		mgr.GetEventRecorderFor("kueue-walltimepolicy-controller"),
+		opts...,
 	)
 	return wpRec.SetupWithManager(mgr)
 }
@@ -389,14 +397,24 @@ func setupProbeEndpoints(mgr ctrl.Manager, certsReady <-chan struct{}) {
 	}
 }
 
+func buildSchedulerOptions(cCache *cache.Cache, cfg *configapi.Configuration) []scheduler.Option {
+	opts := []scheduler.Option{
+		scheduler.WithPodsReadyRequeuingTimestamp(podsReadyRequeuingTimestamp(cfg)),
+		scheduler.WithFairSharing(cfg.FairSharing),
+	}
+	if features.InFlightResourceTimeQuotasEnabled() && cCache != nil {
+		opts = append(opts, scheduler.WithInFlightEvaluator(cCache))
+	}
+	return opts
+}
+
 func setupScheduler(mgr ctrl.Manager, cCache *cache.Cache, queues *queue.Manager, cfg *configapi.Configuration) {
 	sched := scheduler.New(
 		queues,
 		cCache,
 		mgr.GetClient(),
 		mgr.GetEventRecorderFor(constants.AdmissionName),
-		scheduler.WithPodsReadyRequeuingTimestamp(podsReadyRequeuingTimestamp(cfg)),
-		scheduler.WithFairSharing(cfg.FairSharing),
+		buildSchedulerOptions(cCache, cfg)...,
 	)
 	if err := mgr.Add(sched); err != nil {
 		setupLog.Error(err, "Unable to add scheduler to manager")

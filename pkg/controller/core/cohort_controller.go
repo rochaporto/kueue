@@ -32,6 +32,7 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	"sigs.k8s.io/kueue/pkg/cache"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/queue"
 )
 
@@ -71,8 +72,10 @@ func (r *CohortReconciler) Update(e event.UpdateEvent) bool {
 		return false
 	}
 	log := r.log.WithValues("cohort", klog.KObj(newCohort))
+	labelsChanged := features.InFlightResourceTimeQuotasEnabled() && !equality.Semantic.DeepEqual(oldCohort.Labels, newCohort.Labels)
 	if equality.Semantic.DeepEqual(oldCohort.Spec.ResourceGroups, newCohort.Spec.ResourceGroups) &&
-		oldCohort.Spec.Parent == newCohort.Spec.Parent {
+		oldCohort.Spec.Parent == newCohort.Spec.Parent &&
+		!labelsChanged {
 		log.V(2).Info("Skip Cohort update event as Cohort unchanged")
 		return false
 	}

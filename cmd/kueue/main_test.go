@@ -21,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,10 +39,12 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta1"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
+	"sigs.k8s.io/kueue/pkg/cache"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	walltimecontroller "sigs.k8s.io/kueue/pkg/controller/walltime"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/queue"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 )
 
@@ -299,7 +303,7 @@ func TestSetupWalltimePolicyController(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, false)
 		mgr := newFakeMainManager(t)
 
-		if err := setupWalltimePolicyController(mgr); err != nil {
+		if err := setupWalltimePolicyController(mgr, nil, nil); err != nil {
 			t.Fatalf("setupWalltimePolicyController() unexpected error: %v", err)
 		}
 		if mgr.getClientHits != 0 || len(mgr.recorderNames) != 0 || len(mgr.added) != 0 {
@@ -310,16 +314,19 @@ func TestSetupWalltimePolicyController(t *testing.T) {
 
 	t.Run("enabled rejects nil manager", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
-		if err := setupWalltimePolicyController(nil); err == nil {
+		if err := setupWalltimePolicyController(nil, nil, nil); err == nil {
 			t.Fatalf("setupWalltimePolicyController(nil) = nil, want error")
 		}
 	})
 
-	t.Run("enabled registers WalltimePolicyReconciler with manager", func(t *testing.T) {
+	t.Run("enabled registers WalltimePolicyReconciler with cache and queues", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
 		mgr := newFakeMainManager(t)
+		cCache := cache.New(mgr.client)
+		queues := queue.NewManager(mgr.client, cCache)
 
-		if err := setupWalltimePolicyController(mgr); err != nil {
+		if err := setupWalltimePolicyController(mgr, cCache, queues); err != nil {
 			t.Fatalf("setupWalltimePolicyController() unexpected error: %v", err)
 		}
 		if len(mgr.added) != 1 {
@@ -327,6 +334,84 @@ func TestSetupWalltimePolicyController(t *testing.T) {
 		}
 		if len(mgr.recorderNames) != 1 || mgr.recorderNames[0] != "kueue-walltimepolicy-controller" {
 			t.Errorf("mgr.recorderNames = %v, want [kueue-walltimepolicy-controller]", mgr.recorderNames)
+		}
+	})
+}
+
+func TestBuildSchedulerOptionsAndInFlightWiring(t *testing.T) {
+	t.Run("disabled omits explicit WithInFlightEvaluator option", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, false)
+		features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, false)
+
+		mgr := newFakeMainManager(t)
+		cCache := cache.New(mgr.client)
+		cfg := &configapi.Configuration{}
+
+		opts := buildSchedulerOptions(cCache, cfg)
+		if len(opts) != 2 {
+			t.Fatalf("buildSchedulerOptions() len = %d, want 2 when gate disabled", len(opts))
+		}
+	})
+
+	t.Run("enabled explicitly wires WithInFlightEvaluator(cCache) and registers scheduler", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
+
+		mgr := newFakeMainManager(t)
+		cCache := cache.New(mgr.client)
+		queues := queue.NewManager(mgr.client, cCache)
+		cfg := &configapi.Configuration{}
+
+		opts := buildSchedulerOptions(cCache, cfg)
+		if len(opts) != 3 {
+			t.Fatalf("buildSchedulerOptions() len = %d, want 3 when gate enabled", len(opts))
+		}
+
+		setupScheduler(mgr, cCache, queues, cfg)
+		if len(mgr.added) != 1 {
+			t.Fatalf("len(mgr.added) = %d, want 1 after setupScheduler", len(mgr.added))
+		}
+	})
+
+	t.Run("AllAlpha=true enables both WalltimePolicy and InFlightResourceTimeQuotas", func(t *testing.T) {
+		prev := utilfeature.DefaultMutableFeatureGate.DeepCopy()
+		t.Cleanup(func() {
+			utilfeature.DefaultMutableFeatureGate = prev
+			utilfeature.DefaultFeatureGate = prev
+		})
+		if err := utilfeature.DefaultMutableFeatureGate.Set("AllAlpha=true"); err != nil {
+			t.Fatalf("Set(AllAlpha=true): %v", err)
+		}
+		if !features.Enabled(features.WalltimePolicy) {
+			t.Errorf("WalltimePolicy = false under AllAlpha=true, want true")
+		}
+		if !features.InFlightResourceTimeQuotasEnabled() {
+			t.Errorf("InFlightResourceTimeQuotasEnabled() = false under AllAlpha=true, want true")
+		}
+	})
+
+	t.Run("manager context cancellation stops queue burn-down timers cleanly", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+		features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
+
+		mgr := newFakeMainManager(t)
+		cCache := cache.New(mgr.client)
+		queues := queue.NewManager(mgr.client, cCache, queue.WithInFlightMinRequeueInterval(50*time.Millisecond))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			queues.CleanUpOnContext(ctx)
+			close(done)
+		}()
+
+		queues.ScheduleInFlightBurnDown("ClusterQueue/cq-shutdown", "cq-shutdown", time.Hour)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("queues.CleanUpOnContext did not return promptly on context cancellation")
 		}
 	})
 }

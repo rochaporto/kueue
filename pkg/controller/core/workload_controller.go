@@ -834,6 +834,18 @@ func (r *WorkloadReconciler) Update(e event.UpdateEvent) bool {
 			}
 		})
 
+	case features.InFlightResourceTimeQuotasEnabled() &&
+		(prevStatus == workload.StatusQuotaReserved || prevStatus == workload.StatusAdmitted) &&
+		!workload.IsEvicted(oldWl) && workload.IsEvicted(wl):
+		// An evicted workload immediately leaves in-flight resource-time accounting;
+		// cancel stale burn-down timers and requeue associated inadmissible workloads
+		// atomically with updating the cache.
+		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wl, func() {
+			if err := r.cache.UpdateWorkload(oldWl, wlCopy); err != nil {
+				log.Error(err, "Updating workload in cache")
+			}
+		})
+
 	default:
 		// Workload update in the cache is handled here; however, some fields are immutable
 		// and are not supposed to actually change anything.

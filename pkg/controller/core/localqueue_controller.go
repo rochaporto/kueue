@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/queue"
 )
 
@@ -169,6 +171,7 @@ func (r *LocalQueueReconciler) Update(e event.UpdateEvent) bool {
 
 	oldStopPolicy := ptr.Deref(oldLq.Spec.StopPolicy, kueue.None)
 	newStopPolicy := ptr.Deref(newLq.Spec.StopPolicy, kueue.None)
+	labelsChanged := features.InFlightResourceTimeQuotasEnabled() && !equality.Semantic.DeepEqual(oldLq.Labels, newLq.Labels)
 
 	if newStopPolicy == oldStopPolicy {
 		if newStopPolicy == kueue.None {
@@ -179,7 +182,17 @@ func (r *LocalQueueReconciler) Update(e event.UpdateEvent) bool {
 		if err := r.cache.UpdateLocalQueue(oldLq, newLq); err != nil {
 			log.Error(err, "Failed to update localQueue in the cache")
 		}
+		if labelsChanged && newLq.Spec.ClusterQueue != "" {
+			r.queues.CancelInFlightBurnDownForClusterQueue(newLq.Spec.ClusterQueue)
+			r.queues.QueueInadmissibleWorkloads(context.Background(), sets.New(string(newLq.Spec.ClusterQueue)))
+		}
 		return true
+	}
+
+	if labelsChanged {
+		if err := r.cache.UpdateLocalQueue(oldLq, newLq); err != nil {
+			log.Error(err, "Failed to update localQueue in the cache")
+		}
 	}
 
 	if newStopPolicy == kueue.None {
