@@ -351,6 +351,133 @@ func TestCacheInFlightWorkloadLifecycle(t *testing.T) {
 	}
 }
 
+func makeQuotaReservedWorkload(
+	name, ns, lq, cq string,
+	uid types.UID,
+	gpuQty string,
+	maxExecSec *int32,
+	reservedAt time.Time,
+	accumPastSec *int32,
+) *kueue.Workload {
+	wl := makeAdmittedWorkload(name, ns, lq, cq, uid, gpuQty, maxExecSec, reservedAt, accumPastSec)
+	// Keep only QuotaReserved=True (no Admitted=True condition yet), matching a
+	// workload awaiting an AdmissionCheck such as ProvisioningRequest.
+	wl.Status.Conditions = []metav1.Condition{
+		{
+			Type:               kueue.WorkloadQuotaReserved,
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(reservedAt),
+			Reason:             "QuotaReserved",
+		},
+	}
+	return wl
+}
+
+func TestCacheInFlightQuotaReservedPendingAdmissionCheck(t *testing.T) {
+	enableInFlightGates(t)
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cq := makeTestCQ("cq-ac", "cohort-ac-1", nil)
+	c := newTestCacheWithFakeClient(t, cq)
+
+	// Cap CQ to 20000 GPU-s: allows one 4-GPU 3600s job (14400 GPU-s), blocks a second (28800 > 20000).
+	pol := makeTargetRefPolicy(
+		"pol-cq-ac",
+		kueuealpha.PolicyTargetKindClusterQueue,
+		"",
+		"cq-ac",
+		kueuealpha.EnforcementModeEnforce,
+		kueuealpha.ResourceTimeLimit{Name: testGPUResource, LimitSeconds: 20000},
+	)
+	if err := c.AddOrUpdateWalltimePolicy(pol); err != nil {
+		t.Fatalf("AddOrUpdateWalltimePolicy failed: %v", err)
+	}
+
+	cqScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", "cq-ac")
+	cohort1Scope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "cohort-ac-1")
+	cohort2Scope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "cohort-ac-2")
+
+	// Cycle 1: reserve quota for wl-A while an AdmissionCheck (e.g. ProvisioningRequest) is pending.
+	wlA := makeQuotaReservedWorkload("wl-a", "team-a", "lq-1", "cq-ac", "uid-ac-a", "4", ptr.To[int32](3600), t0, nil)
+	if err := c.AssumeWorkload(wlA); err != nil {
+		t.Fatalf("AssumeWorkload(wlA) failed: %v", err)
+	}
+	assertFloatNear(t, "committed after AssumeWorkload(QuotaReserved only)", c.InFlightCommitted(cqScope, testGPUResource, t0), 14400)
+
+	// Watch confirmation while still QuotaReserved (not Admitted) must not double-count.
+	if !c.AddOrUpdateWorkload(wlA.DeepCopy()) {
+		t.Fatal("AddOrUpdateWorkload(wlA) returned false")
+	}
+	assertFloatNear(t, "committed after AddOrUpdateWorkload(QuotaReserved only)", c.InFlightCommitted(cqScope, testGPUResource, t0), 14400)
+
+	// Cycle 2 at t0 + 60s: NewCycleView must reflect wl-A's commitment and block wl-B.
+	tCycle2 := t0.Add(60 * time.Second)
+	view2 := c.NewCycleView(tCycle2)
+	gotGauge := testutil.ToFloat64(metrics.WalltimeInFlightCommittedResourceSeconds.WithLabelValues("ClusterQueue", "cq-ac", string(testGPUResource)))
+	assertFloatNear(t, "gauge while awaiting AdmissionCheck", gotGauge, 14400)
+
+	wlB := makeCandidateWorkload("wl-b", "team-a", "lq-1", "4", ptr.To[int32](3600), nil)
+	resB := view2.Evaluate(wlB, "cq-ac", tCycle2)
+	if resB.Allowed {
+		t.Fatal("wl-B (14400 GPU-s) must be blocked in Cycle 2 while wl-A holds 14400 GPU-s quota reservation (limit 20000)")
+	}
+	if resB.Reason != constants.InFlightWalltimeLimitExceeded {
+		t.Fatalf("got reason %q, want %q", resB.Reason, constants.InFlightWalltimeLimitExceeded)
+	}
+
+	// A smaller workload that fits within remaining headroom (14400 + 3600 <= 20000) is still allowed.
+	wlSmall := makeCandidateWorkload("wl-small", "team-a", "lq-1", "1", ptr.To[int32](3600), nil)
+	if resSmall := view2.Evaluate(wlSmall, "cq-ac", tCycle2); !resSmall.Allowed {
+		t.Fatalf("wl-small (3600 GPU-s) should fit alongside wl-A (14400+3600 <= 20000), got: %s", resSmall.Message)
+	}
+
+	// Long AdmissionCheck wait (t0 + 7200s > maxExec=3600s): wl-A has not started running yet,
+	// so its full commitment must NOT prematurely expire before Admitted=True.
+	tLongWait := t0.Add(7200 * time.Second)
+	viewLongWait := c.NewCycleView(tLongWait)
+	if resBLate := viewLongWait.Evaluate(wlB, "cq-ac", tLongWait); resBLate.Allowed {
+		t.Fatal("wl-A must not expire while still awaiting AdmissionCheck; wl-B must remain blocked")
+	}
+
+	// Reparenting CQ while wl-A is pending admission moves commitment to the new cohort with zero leak on the old cohort.
+	if err := c.UpdateClusterQueue(makeTestCQ("cq-ac", "cohort-ac-2", nil)); err != nil {
+		t.Fatalf("UpdateClusterQueue(reparent) failed: %v", err)
+	}
+	assertFloatNear(t, "old cohort after reparent while pending admission", c.InFlightCommitted(cohort1Scope, testGPUResource, tLongWait), 0)
+	assertFloatNear(t, "new cohort after reparent while pending admission", c.InFlightCommitted(cohort2Scope, testGPUResource, tLongWait), 14400)
+
+	// Once AdmissionCheck completes and wl-A transitions to Admitted=True at tAdmit,
+	// burn-down begins from tAdmit without double-counting.
+	tAdmit := tLongWait
+	wlAAdmitted := makeAdmittedWorkload("wl-a", "team-a", "lq-1", "cq-ac", "uid-ac-a", "4", ptr.To[int32](3600), tAdmit, nil)
+	if err := c.UpdateWorkload(wlA, wlAAdmitted); err != nil {
+		t.Fatalf("UpdateWorkload(admitted) failed: %v", err)
+	}
+	assertFloatNear(t, "committed at admission transition", c.InFlightCommitted(cqScope, testGPUResource, tAdmit), 14400)
+	assertFloatNear(t, "committed midway through run", c.InFlightCommitted(cqScope, testGPUResource, tAdmit.Add(1800*time.Second)), 7200)
+
+	// After 2400s of execution, wl-A has 4*1200 = 4800 GPU-s left -> wl-B (14400) now fits (19200 <= 20000).
+	tBurned := tAdmit.Add(2400 * time.Second)
+	if resBurned := c.NewCycleView(tBurned).Evaluate(wlB, "cq-ac", tBurned); !resBurned.Allowed {
+		t.Fatalf("wl-B should fit once wl-A burns down to 4800 GPU-s, got: %s", resBurned.Message)
+	}
+	// At tAdmit + 3600s, wl-A expires cleanly.
+	assertFloatNear(t, "committed at expiry", c.InFlightCommitted(cqScope, testGPUResource, tAdmit.Add(3600*time.Second)), 0)
+
+	// Verify ForgetWorkload on a QuotaReserved-not-Admitted workload immediately releases commitment.
+	wlC := makeQuotaReservedWorkload("wl-c", "team-a", "lq-1", "cq-ac", "uid-ac-c", "4", ptr.To[int32](3600), t0, nil)
+	if err := c.AssumeWorkload(wlC); err != nil {
+		t.Fatalf("AssumeWorkload(wlC) failed: %v", err)
+	}
+	assertFloatNear(t, "committed after AssumeWorkload(wlC)", c.InFlightCommitted(cqScope, testGPUResource, tAdmit.Add(3600*time.Second)), 14400)
+	if err := c.ForgetWorkload(wlC); err != nil {
+		t.Fatalf("ForgetWorkload(wlC) failed: %v", err)
+	}
+	assertFloatNear(t, "committed after ForgetWorkload(wlC)", c.InFlightCommitted(cqScope, testGPUResource, tAdmit.Add(3600*time.Second)), 0)
+}
+
 func TestCacheInFlightPreemptedWorkloadReadmission(t *testing.T) {
 	enableInFlightGates(t)
 	metrics.Reset()

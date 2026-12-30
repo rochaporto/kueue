@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -43,22 +44,29 @@ type inFlightMetricKey struct {
 	resource corev1.ResourceName
 }
 
+type pendingAdmissionEntry struct {
+	wl     *kueue.Workload
+	scopes []walltime.InFlightScopeKey
+}
+
 // inFlightCacheState holds the live in-flight resource-time accounting state,
 // cached WalltimePolicies, target object labels, and published Prometheus
 // gauge series. All fields are guarded by Cache.RWMutex.
 type inFlightCacheState struct {
-	accounting      *walltime.InFlightAccounting
-	policies        map[string]*kueuealpha.WalltimePolicy
-	scopeLabels     map[walltime.InFlightScopeKey]map[string]string
-	publishedSeries map[inFlightMetricKey]struct{}
+	accounting       *walltime.InFlightAccounting
+	pendingAdmission map[string]pendingAdmissionEntry
+	policies         map[string]*kueuealpha.WalltimePolicy
+	scopeLabels      map[walltime.InFlightScopeKey]map[string]string
+	publishedSeries  map[inFlightMetricKey]struct{}
 }
 
 func newInFlightCacheState() *inFlightCacheState {
 	return &inFlightCacheState{
-		accounting:      walltime.NewInFlightAccounting(),
-		policies:        make(map[string]*kueuealpha.WalltimePolicy),
-		scopeLabels:     make(map[walltime.InFlightScopeKey]map[string]string),
-		publishedSeries: make(map[inFlightMetricKey]struct{}),
+		accounting:       walltime.NewInFlightAccounting(),
+		pendingAdmission: make(map[string]pendingAdmissionEntry),
+		policies:         make(map[string]*kueuealpha.WalltimePolicy),
+		scopeLabels:      make(map[walltime.InFlightScopeKey]map[string]string),
+		publishedSeries:  make(map[inFlightMetricKey]struct{}),
 	}
 }
 
@@ -231,6 +239,7 @@ func (c *Cache) NewCycleView(now time.Time) walltime.InFlightCycleView {
 		return noopInFlightCycleView{}
 	}
 
+	c.anchorPendingAdmissionLocked(now)
 	c.syncInFlightMetricsLocked(now)
 
 	snap := c.snapshotInFlightPoliciesLocked()
@@ -255,6 +264,7 @@ func (c *Cache) InFlightCommitted(scope walltime.InFlightScopeKey, res corev1.Re
 	if c.inFlight == nil {
 		return 0
 	}
+	c.anchorPendingAdmissionLocked(now)
 	return c.inFlight.accounting.Committed(scope, res, now)
 }
 
@@ -298,14 +308,48 @@ func (c *Cache) syncWorkloadInFlightLocked(w *kueue.Workload, cq *clusterQueue) 
 		return
 	}
 	state := c.ensureInFlightLocked()
-	state.accounting.AddWorkload(w, scopes)
+	key := walltime.WorkloadKey(w)
+	if hasAdmittedTransitionTime(w) {
+		delete(state.pendingAdmission, key)
+		state.accounting.AddWorkload(w, scopes)
+		return
+	}
+	// Workload holds QuotaReserved=True without an active Admitted=True
+	// transition (e.g. awaiting an AdmissionCheck such as ProvisioningRequest).
+	// Hold its full remaining execution-time commitment until it transitions to
+	// Admitted=True or is forgotten/evicted/deleted. Remove any prior anchored
+	// accounting entry so scope reparenting cannot leave stale scopes behind.
+	state.accounting.RemoveWorkloadByKey(key)
+	state.pendingAdmission[key] = pendingAdmissionEntry{
+		wl:     w.DeepCopy(),
+		scopes: scopes,
+	}
+}
+
+func (c *Cache) anchorPendingAdmissionLocked(now time.Time) {
+	if c.inFlight == nil || len(c.inFlight.pendingAdmission) == 0 {
+		return
+	}
+	for _, entry := range c.inFlight.pendingAdmission {
+		c.inFlight.accounting.AddWorkloadAt(entry.wl, entry.scopes, now)
+	}
+}
+
+func (c *Cache) removeWorkloadObjFromInFlightLocked(w *kueue.Workload) {
+	if c.inFlight == nil || w == nil {
+		return
+	}
+	if key := walltime.WorkloadKey(w); key != "" {
+		delete(c.inFlight.pendingAdmission, key)
+	}
+	c.inFlight.accounting.RemoveWorkload(w)
 }
 
 func (c *Cache) removeWorkloadFromInFlightLocked(w *kueue.Workload) {
 	if !features.InFlightResourceTimeQuotasEnabled() || c.inFlight == nil || w == nil {
 		return
 	}
-	c.inFlight.accounting.RemoveWorkload(w)
+	c.removeWorkloadObjFromInFlightLocked(w)
 }
 
 // removeWorkloadFromInFlightFromCQLocked removes both the incoming workload
@@ -317,10 +361,10 @@ func (c *Cache) removeWorkloadFromInFlightFromCQLocked(cq *clusterQueue, w *kueu
 	}
 	if cq != nil {
 		if wi, exists := cq.Workloads[workload.Key(w)]; exists && wi != nil && wi.Obj != nil {
-			c.inFlight.accounting.RemoveWorkload(wi.Obj)
+			c.removeWorkloadObjFromInFlightLocked(wi.Obj)
 		}
 	}
-	c.inFlight.accounting.RemoveWorkload(w)
+	c.removeWorkloadObjFromInFlightLocked(w)
 }
 
 func (c *Cache) removeClusterQueueWorkloadsInFlightLocked(cq *clusterQueue) {
@@ -329,7 +373,7 @@ func (c *Cache) removeClusterQueueWorkloadsInFlightLocked(cq *clusterQueue) {
 	}
 	for _, wi := range cq.Workloads {
 		if wi != nil && wi.Obj != nil {
-			c.inFlight.accounting.RemoveWorkload(wi.Obj)
+			c.removeWorkloadObjFromInFlightLocked(wi.Obj)
 		}
 	}
 }
@@ -534,13 +578,21 @@ func isTrackableInFlightWorkload(w *kueue.Workload) bool {
 	if w == nil {
 		return false
 	}
-	if !workload.HasQuotaReservation(w) || !workload.IsAdmitted(w) {
+	if !workload.HasQuotaReservation(w) {
 		return false
 	}
 	if workload.IsFinished(w) || workload.IsEvicted(w) {
 		return false
 	}
 	return true
+}
+
+func hasAdmittedTransitionTime(w *kueue.Workload) bool {
+	if w == nil {
+		return false
+	}
+	cond := apimeta.FindStatusCondition(w.Status.Conditions, kueue.WorkloadAdmitted)
+	return cond != nil && cond.Status == metav1.ConditionTrue && !cond.LastTransitionTime.IsZero()
 }
 
 func workloadPriorityClassName(wl *kueue.Workload) string {
