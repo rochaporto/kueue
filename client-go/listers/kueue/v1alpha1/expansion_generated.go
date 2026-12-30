@@ -20,3 +20,7 @@ package v1alpha1
 // TopologyListerExpansion allows custom methods to be added to
 // TopologyLister.
 type TopologyListerExpansion interface{}
+
+// WalltimePolicyListerExpansion allows custom methods to be added to
+// WalltimePolicyLister.
+type WalltimePolicyListerExpansion interface{}

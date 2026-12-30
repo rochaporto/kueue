@@ -25,6 +25,8 @@ import (
 type Interface interface {
 	// Topologies returns a TopologyInformer.
 	Topologies() TopologyInformer
+	// WalltimePolicies returns a WalltimePolicyInformer.
+	WalltimePolicies() WalltimePolicyInformer
 }
 
 type version struct {
@@ -41,4 +43,9 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 // Topologies returns a TopologyInformer.
 func (v *version) Topologies() TopologyInformer {
 	return &topologyInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
+// WalltimePolicies returns a WalltimePolicyInformer.
+func (v *version) WalltimePolicies() WalltimePolicyInformer {
+	return &walltimePolicyInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
