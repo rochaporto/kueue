@@ -326,14 +326,23 @@ func makeInFlightPolicy(
 
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	if cond() {
+		return
 	}
-	t.Fatalf("timed out waiting for %s", desc)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		}
+	}
 }
 
 func runBothPreemptionModes(t *testing.T, fn func(t *testing.T)) {
@@ -677,7 +686,7 @@ func TestInFlightLimitAuditModeAdmitsAndEmitsMetric(t *testing.T) {
 }
 
 func TestInFlightLimitBurnDownRequeueAndReadmission(t *testing.T) {
-	t.Run("schedules timer at excess/active_TRES (> 30s) and admits after burn-down", func(t *testing.T) {
+	t.Run("schedules timer at excess over active_TRES (> 30s) and admits after burn-down", func(t *testing.T) {
 		// Running: 4 GPUs * 200s = 800 GPU-s.
 		// Candidate: 2 GPUs * 250s = 500 GPU-s.
 		// Limit: 1000 GPU-s -> excess = 300 GPU-s, activeTRES = 4 GPUs -> deltaT = 300 / 4 = 75s.
