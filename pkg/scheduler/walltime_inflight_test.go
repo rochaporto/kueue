@@ -1127,3 +1127,225 @@ func TestCollectInFlightBurnDowns(t *testing.T) {
 		t.Errorf("got[1] = %+v, want {Cohort:eng 45s}", got[1])
 	}
 }
+
+type recordedCall struct {
+	wlKey string
+	now   time.Time
+}
+
+type recordingInFlightEvaluator struct {
+	delegate walltime.InFlightEvaluator
+	mu       sync.Mutex
+	evals    []recordedCall
+	admits   []recordedCall
+}
+
+func (r *recordingInFlightEvaluator) NewCycleView(now time.Time) walltime.InFlightCycleView {
+	return &recordingInFlightCycleView{
+		parent:   r,
+		delegate: r.delegate.NewCycleView(now),
+	}
+}
+
+type recordingInFlightCycleView struct {
+	parent   *recordingInFlightEvaluator
+	delegate walltime.InFlightCycleView
+}
+
+func (v *recordingInFlightCycleView) Evaluate(wl *kueue.Workload, cqName kueue.ClusterQueueReference, now time.Time) walltime.EvaluationResult {
+	v.parent.mu.Lock()
+	v.parent.evals = append(v.parent.evals, recordedCall{wlKey: workload.Key(wl), now: now})
+	v.parent.mu.Unlock()
+	return v.delegate.Evaluate(wl, cqName, now)
+}
+
+func (v *recordingInFlightCycleView) RecordAdmitted(wl *kueue.Workload, cqName kueue.ClusterQueueReference, now time.Time) {
+	v.parent.mu.Lock()
+	v.parent.admits = append(v.parent.admits, recordedCall{wlKey: workload.Key(wl), now: now})
+	v.parent.mu.Unlock()
+	v.delegate.RecordAdmitted(wl, cqName, now)
+}
+
+func TestInFlightLimitWaitForPodsReadyUsesAdmissionTime(t *testing.T) {
+	enableInFlightFeatureGates(t)
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	baseCtx, _ := utiltesting.ContextWithLog(t)
+	ctx, cancel := context.WithCancel(baseCtx)
+	t.Cleanup(cancel)
+
+	t0 := defaultTestNow
+	waitDelta := 4*time.Minute + 50*time.Second
+	wantAdmitTime := t0.Add(waitDelta)
+	fakeClock := testingclock.NewFakeClock(t0)
+
+	ns1 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}
+	ns2 := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns2"}}
+	cq1 := utiltesting.MakeClusterQueue("cq1").
+		Cohort("shared").
+		QueueingStrategy(kueue.BestEffortFIFO).
+		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
+			Resource(testGPUResource, "16").Obj()).
+		Obj()
+	cq2 := utiltesting.MakeClusterQueue("cq2").
+		Cohort("shared").
+		QueueingStrategy(kueue.BestEffortFIFO).
+		ResourceGroup(*utiltesting.MakeFlavorQuotas("default").
+			Resource(testGPUResource, "16").Obj()).
+		Obj()
+	lq1 := utiltesting.MakeLocalQueue("lq1", "ns1").ClusterQueue("cq1").Obj()
+	lq2 := utiltesting.MakeLocalQueue("lq2", "ns2").ClusterQueue("cq2").Obj()
+
+	// wl-a is admitted in cq1 without PodsReady=True, so WaitForPodsReady blocks wl-b.
+	// Cohort limit = 100h (360000s): wl-a holds 1*1h=1h, wl-b holds 4*15h=60h (admits),
+	// wl-c needs 4*15h=60h -> held at Evaluate after wl-b admits, verifying Evaluate(wl-c)
+	// uses post-WaitForPodsReady time (t0 + 4m50s) rather than stale startTime t0.
+	wlA := makeAdmittedGPUWorkload("wl-a", "ns1", "lq1", "cq1", "1", ptr.To[int32](3600), 0, t0)
+	wlB := makeGPUWorkload("wl-b", "ns1", "lq1", "4", ptr.To[int32](54000), 100, t0)
+	wlC := makeGPUWorkload("wl-c", "ns2", "lq2", "4", ptr.To[int32](54000), 50, t0)
+
+	objs := []client.Object{ns1, ns2, cq1, cq2, lq1, lq2, wlA, wlB, wlC}
+	cl := utiltesting.NewClientBuilder().
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: utiltesting.TreatSSAAsStrategicMerge,
+		}).
+		WithObjects(objs...).
+		WithStatusSubresource(objs...).
+		Build()
+
+	recorder := &utiltesting.EventRecorder{}
+	cqCache := cache.New(cl, cache.WithPodsReadyTracking(true))
+	qManager := queue.NewManager(cl, cqCache, queue.WithClock(fakeClock))
+	cqCache.AddOrUpdateResourceFlavor(utiltesting.MakeResourceFlavor("default").Obj())
+
+	for _, lq := range []*kueue.LocalQueue{lq1, lq2} {
+		if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+			t.Fatalf("AddLocalQueue(%s/%s): %v", lq.Namespace, lq.Name, err)
+		}
+	}
+	for _, cq := range []*kueue.ClusterQueue{cq1, cq2} {
+		if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatalf("cache.AddClusterQueue(%s): %v", cq.Name, err)
+		}
+		if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatalf("queue.AddClusterQueue(%s): %v", cq.Name, err)
+		}
+	}
+	if !cqCache.AddOrUpdateWorkload(wlA) {
+		t.Fatalf("AddOrUpdateWorkload(wl-a) returned false")
+	}
+
+	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", "shared")
+	acc := walltime.NewInFlightAccounting()
+	acc.AddWorkload(wlA, []walltime.InFlightScopeKey{cohortScope})
+	pol := makeInFlightPolicy("shared-cap", cohortScope, kueuealpha.EnforcementModeEnforce, 360000, nil)
+	baseEval := walltime.NewInFlightEvaluator(acc, func(_ *kueue.Workload, cqName kueue.ClusterQueueReference) []walltime.ScopedInFlightPolicy {
+		if cqName == "cq1" || cqName == "cq2" {
+			return []walltime.ScopedInFlightPolicy{pol}
+		}
+		return nil
+	})
+	recEval := &recordingInFlightEvaluator{delegate: baseEval}
+
+	sched := New(qManager, cqCache, cl, recorder, WithClock(fakeClock), WithInFlightEvaluator(recEval))
+	var (
+		admitWG      sync.WaitGroup
+		mu           sync.Mutex
+		admittedObjs = make(map[string]*kueue.Workload)
+	)
+	sched.applyAdmission = func(ctx context.Context, w *kueue.Workload) error {
+		mu.Lock()
+		admittedObjs[workload.Key(w)] = w.DeepCopy()
+		mu.Unlock()
+		return workload.ApplyAdmissionStatus(ctx, cl, w, false)
+	}
+	sched.setAdmissionRoutineWrapper(routine.NewWrapper(
+		func() { admitWG.Add(1) },
+		func() { admitWG.Done() },
+	))
+
+	go cqCache.CleanUpOnContext(ctx)
+	go qManager.CleanUpOnContext(ctx)
+
+	cycleDone := make(chan struct{})
+	go func() {
+		defer close(cycleDone)
+		sched.schedule(ctx)
+		admitWG.Wait()
+	}()
+
+	// Wait until wl-b enters the WaitForPodsReady block (QuotaReserved=False, Reason="Waiting").
+	waitForCondition(t, 2*time.Second, "wl-b waiting for PodsReady", func() bool {
+		var cur kueue.Workload
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns1", Name: "wl-b"}, &cur); err != nil {
+			return false
+		}
+		cond := apimeta.FindStatusCondition(cur.Status.Conditions, kueue.WorkloadQuotaReserved)
+		return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "Waiting"
+	})
+
+	// Advance fake clock by 4m50s while blocked in WaitForPodsReady, then mark wl-a PodsReady=True.
+	fakeClock.Step(waitDelta)
+	wlAReady := wlA.DeepCopy()
+	apimeta.SetStatusCondition(&wlAReady.Status.Conditions, metav1.Condition{
+		Type:   kueue.WorkloadPodsReady,
+		Status: metav1.ConditionTrue,
+		Reason: kueue.WorkloadPodsReady,
+	})
+	if err := cqCache.UpdateWorkload(wlA, wlAReady); err != nil {
+		t.Fatalf("UpdateWorkload(wlA, wlAReady): %v", err)
+	}
+
+	select {
+	case <-cycleDone:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-cycleDone
+		t.Fatalf("timed out waiting for schedule cycle to complete after PodsReady unblock")
+	}
+
+	mu.Lock()
+	gotB := admittedObjs["ns1/wl-b"]
+	gotC := admittedObjs["ns2/wl-c"]
+	mu.Unlock()
+	if gotB == nil {
+		t.Fatalf("expected wl-b to be admitted after PodsReady unblock")
+	}
+	if gotC != nil {
+		t.Fatalf("expected wl-c to be held by Cohort inFlightLimit after wl-b admission")
+	}
+
+	// Verify Admitted.LastTransitionTime was NOT backdated to stale cycle startTime t0.
+	admittedCond := apimeta.FindStatusCondition(gotB.Status.Conditions, kueue.WorkloadAdmitted)
+	if admittedCond == nil || admittedCond.Status != metav1.ConditionTrue {
+		t.Fatalf("wl-b Admitted condition = %+v, want True", admittedCond)
+	}
+	if admittedCond.LastTransitionTime.Time.Equal(t0) {
+		t.Errorf("wl-b Admitted.LastTransitionTime = %v, must not be backdated to pre-WaitForPodsReady startTime %v", admittedCond.LastTransitionTime.Time, t0)
+	}
+
+	// Verify RecordAdmitted for wl-b and subsequent Evaluate for wl-c used post-wait time (t0 + 4m50s).
+	recEval.mu.Lock()
+	defer recEval.mu.Unlock()
+	var (
+		gotAdmitB time.Time
+		gotEvalC  time.Time
+	)
+	for _, c := range recEval.admits {
+		if c.wlKey == "ns1/wl-b" {
+			gotAdmitB = c.now
+		}
+	}
+	for _, c := range recEval.evals {
+		if c.wlKey == "ns2/wl-c" {
+			gotEvalC = c.now
+		}
+	}
+	if !gotAdmitB.Equal(wantAdmitTime) {
+		t.Errorf("RecordAdmitted(wl-b) now = %v, want post-WaitForPodsReady %v", gotAdmitB, wantAdmitTime)
+	}
+	if !gotEvalC.Equal(wantAdmitTime) {
+		t.Errorf("Evaluate(wl-c) now = %v, want post-WaitForPodsReady %v", gotEvalC, wantAdmitTime)
+	}
+}

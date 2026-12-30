@@ -22,13 +22,10 @@ import (
 	"maps"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -268,7 +265,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 
 		var inFlightRes walltime.EvaluationResult
 		if inFlightView != nil {
-			inFlightRes = inFlightView.Evaluate(e.Obj, kueue.ClusterQueueReference(e.ClusterQueue), startTime)
+			inFlightRes = inFlightView.Evaluate(e.Obj, kueue.ClusterQueueReference(e.ClusterQueue), s.clock.Now())
 			if !inFlightRes.Allowed {
 				s.handleInFlightHold(log, e, inFlightRes)
 				continue
@@ -359,7 +356,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 			log.V(5).Info("Finished waiting for all admitted workloads to be in the PodsReady condition")
 		}
 		e.status = nominated
-		if err := s.admit(ctx, e, cq, inFlightView, startTime); err != nil {
+		if err := s.admit(ctx, e, cq, inFlightView); err != nil {
 			e.inadmissibleMsg = fmt.Sprintf("Failed to admit workload: %v", err)
 		} else if len(inFlightRes.AuditViolations) > 0 {
 			s.recordInFlightAuditViolations(log, inFlightRes.AuditViolations)
@@ -608,7 +605,7 @@ func (s *Scheduler) validateLimitRange(ctx context.Context, wi *workload.Info) e
 // admit sets the admitting clusterQueue and flavors into the workload of
 // the entry, and asynchronously updates the object in the apiserver after
 // assuming it in the cache.
-func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueSnapshot, inFlightView walltime.InFlightCycleView, now time.Time) error {
+func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueSnapshot, inFlightView walltime.InFlightCycleView) error {
 	log := ctrl.LoggerFrom(ctx)
 	newWorkload := e.Obj.DeepCopy()
 	admission := &kueue.Admission{
@@ -616,14 +613,11 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *cache.ClusterQueueS
 		PodSetAssignments: e.assignment.ToAPI(),
 	}
 
+	now := s.clock.Now()
 	workload.SetQuotaReservation(newWorkload, admission)
 	if workload.HasAllChecks(newWorkload, workload.AdmissionChecksForWorkload(log, newWorkload, cq.AdmissionChecks)) {
 		// sync Admitted, ignore the result since an API update is always done.
-		if workload.SyncAdmittedCondition(newWorkload, now) {
-			if cond := apimeta.FindStatusCondition(newWorkload.Status.Conditions, kueue.WorkloadAdmitted); cond != nil {
-				cond.LastTransitionTime = metav1.NewTime(now)
-			}
-		}
+		_ = workload.SyncAdmittedCondition(newWorkload, now)
 	}
 	if err := s.cache.AssumeWorkload(newWorkload); err != nil {
 		return err
