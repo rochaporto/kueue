@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 
@@ -111,6 +112,10 @@ type Cache struct {
 	hm hierarchy.Manager[*clusterQueue, *cohort]
 
 	tasCache TASCache
+
+	walltimePolicies         map[string]*kueuealpha.WalltimePolicy
+	workloadPriorityClasses  map[string]map[string]string
+	workloadRemovalListeners []WorkloadRemovalListener
 }
 
 func New(client client.Client, opts ...Option) *Cache {
@@ -119,15 +124,17 @@ func New(client client.Client, opts ...Option) *Cache {
 		opt(&options)
 	}
 	c := &Cache{
-		client:              client,
-		assumedWorkloads:    make(map[string]string),
-		resourceFlavors:     make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor),
-		admissionChecks:     make(map[string]AdmissionCheck),
-		podsReadyTracking:   options.podsReadyTracking,
-		workloadInfoOptions: options.workloadInfoOptions,
-		fairSharingEnabled:  options.fairSharingEnabled,
-		hm:                  hierarchy.NewManager[*clusterQueue, *cohort](newCohort),
-		tasCache:            NewTASCache(client),
+		client:                  client,
+		assumedWorkloads:        make(map[string]string),
+		resourceFlavors:         make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor),
+		admissionChecks:         make(map[string]AdmissionCheck),
+		podsReadyTracking:       options.podsReadyTracking,
+		workloadInfoOptions:     options.workloadInfoOptions,
+		fairSharingEnabled:      options.fairSharingEnabled,
+		hm:                      hierarchy.NewManager[*clusterQueue, *cohort](newCohort),
+		tasCache:                NewTASCache(client),
+		walltimePolicies:        make(map[string]*kueuealpha.WalltimePolicy),
+		workloadPriorityClasses: make(map[string]map[string]string),
 	}
 	c.podsReadyCond.L = &c.RWMutex
 	return c
@@ -380,6 +387,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 		qKey := queueKey(&q)
 		qImpl := &queue{
 			key:                qKey,
+			labels:             maps.Clone(q.Labels),
 			reservingWorkloads: 0,
 			admittedWorkloads:  0,
 			//TODO: rename this to better distinguish between reserved and in use quantities
@@ -479,11 +487,16 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 }
 
 func (c *Cache) UpdateLocalQueue(oldQ, newQ *kueue.LocalQueue) error {
-	if oldQ.Spec.ClusterQueue == newQ.Spec.ClusterQueue {
-		return nil
-	}
 	c.Lock()
 	defer c.Unlock()
+	if oldQ.Spec.ClusterQueue == newQ.Spec.ClusterQueue {
+		if cq, ok := c.hm.ClusterQueues[string(newQ.Spec.ClusterQueue)]; ok {
+			if lq, exists := cq.localQueues[queueKey(newQ)]; exists {
+				lq.labels = maps.Clone(newQ.Labels)
+			}
+		}
+		return nil
+	}
 	cq, ok := c.hm.ClusterQueues[string(oldQ.Spec.ClusterQueue)]
 	if ok {
 		cq.deleteLocalQueue(oldQ)
@@ -524,46 +537,72 @@ func (c *Cache) addOrUpdateWorkload(w *kueue.Workload) bool {
 }
 
 func (c *Cache) UpdateWorkload(oldWl, newWl *kueue.Workload) error {
-	c.Lock()
-	defer c.Unlock()
-	if workload.HasQuotaReservation(oldWl) {
-		cq, ok := c.hm.ClusterQueues[string(oldWl.Status.Admission.ClusterQueue)]
-		if !ok {
-			return errors.New("old ClusterQueue doesn't exist")
+	var (
+		removedCQ string
+		listeners []WorkloadRemovalListener
+	)
+	err := func() error {
+		c.Lock()
+		defer c.Unlock()
+		if workload.HasQuotaReservation(oldWl) {
+			cq, ok := c.hm.ClusterQueues[string(oldWl.Status.Admission.ClusterQueue)]
+			if !ok {
+				return errors.New("old ClusterQueue doesn't exist")
+			}
+			cq.deleteWorkload(oldWl)
+			if !workload.HasQuotaReservation(newWl) || oldWl.Status.Admission.ClusterQueue != newWl.Status.Admission.ClusterQueue {
+				removedCQ = cq.Name
+				listeners = c.snapshotRemovalListenersLocked()
+			}
 		}
-		cq.deleteWorkload(oldWl)
-	}
-	c.cleanupAssumedState(oldWl)
+		c.cleanupAssumedState(oldWl)
 
-	if !workload.HasQuotaReservation(newWl) {
-		return nil
+		if !workload.HasQuotaReservation(newWl) {
+			return nil
+		}
+		cq, ok := c.hm.ClusterQueues[string(newWl.Status.Admission.ClusterQueue)]
+		if !ok {
+			return errors.New("new ClusterQueue doesn't exist")
+		}
+		if c.podsReadyTracking {
+			c.podsReadyCond.Broadcast()
+		}
+		return cq.addWorkload(newWl)
+	}()
+	if err == nil && removedCQ != "" {
+		notifyWorkloadRemovalListeners(listeners, oldWl, removedCQ)
 	}
-	cq, ok := c.hm.ClusterQueues[string(newWl.Status.Admission.ClusterQueue)]
-	if !ok {
-		return errors.New("new ClusterQueue doesn't exist")
-	}
-	if c.podsReadyTracking {
-		c.podsReadyCond.Broadcast()
-	}
-	return cq.addWorkload(newWl)
+	return err
 }
 
 func (c *Cache) DeleteWorkload(w *kueue.Workload) error {
-	c.Lock()
-	defer c.Unlock()
+	var (
+		removedCQ string
+		listeners []WorkloadRemovalListener
+	)
+	err := func() error {
+		c.Lock()
+		defer c.Unlock()
 
-	cq := c.clusterQueueForWorkload(w)
-	if cq == nil {
-		return ErrCqNotFound
+		cq := c.clusterQueueForWorkload(w)
+		if cq == nil {
+			return ErrCqNotFound
+		}
+
+		c.cleanupAssumedState(w)
+
+		cq.deleteWorkload(w)
+		removedCQ = cq.Name
+		listeners = c.snapshotRemovalListenersLocked()
+		if c.podsReadyTracking {
+			c.podsReadyCond.Broadcast()
+		}
+		return nil
+	}()
+	if err == nil {
+		notifyWorkloadRemovalListeners(listeners, w, removedCQ)
 	}
-
-	c.cleanupAssumedState(w)
-
-	cq.deleteWorkload(w)
-	if c.podsReadyTracking {
-		c.podsReadyCond.Broadcast()
-	}
-	return nil
+	return err
 }
 
 func (c *Cache) IsAssumedOrAdmittedWorkload(w workload.Info) bool {
@@ -609,27 +648,39 @@ func (c *Cache) AssumeWorkload(w *kueue.Workload) error {
 }
 
 func (c *Cache) ForgetWorkload(w *kueue.Workload) error {
-	c.Lock()
-	defer c.Unlock()
+	var (
+		removedCQ string
+		listeners []WorkloadRemovalListener
+	)
+	err := func() error {
+		c.Lock()
+		defer c.Unlock()
 
-	if _, assumed := c.assumedWorkloads[workload.Key(w)]; !assumed {
-		return errors.New("the workload is not assumed")
-	}
-	c.cleanupAssumedState(w)
+		if _, assumed := c.assumedWorkloads[workload.Key(w)]; !assumed {
+			return errors.New("the workload is not assumed")
+		}
+		c.cleanupAssumedState(w)
 
-	if !workload.HasQuotaReservation(w) {
-		return errWorkloadNotAdmitted
-	}
+		if !workload.HasQuotaReservation(w) {
+			return errWorkloadNotAdmitted
+		}
 
-	cq, ok := c.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
-	if !ok {
-		return ErrCqNotFound
+		cq, ok := c.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
+		if !ok {
+			return ErrCqNotFound
+		}
+		cq.deleteWorkload(w)
+		removedCQ = cq.Name
+		listeners = c.snapshotRemovalListenersLocked()
+		if c.podsReadyTracking {
+			c.podsReadyCond.Broadcast()
+		}
+		return nil
+	}()
+	if err == nil {
+		notifyWorkloadRemovalListeners(listeners, w, removedCQ)
 	}
-	cq.deleteWorkload(w)
-	if c.podsReadyTracking {
-		c.podsReadyCond.Broadcast()
-	}
-	return nil
+	return err
 }
 
 type ClusterQueueUsageStats struct {

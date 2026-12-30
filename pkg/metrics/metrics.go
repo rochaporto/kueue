@@ -271,6 +271,14 @@ the maximum possible share value.`,
 			Help:      "The total number of walltime policy decisions tracking Audit and Enforce defaults, rejections, and PolicyConflict events, per 'policy', 'mode', 'action', and 'reason'",
 		}, []string{"policy", "mode", "action", "reason"},
 	)
+
+	WalltimeInFlightCommittedResourceSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "walltime_inflight_committed_resource_seconds",
+			Help:      "The live committed in-flight resource-seconds across active (QuotaReserved or Admitted) workloads per governed scope, by 'scope_kind', 'scope_name', and 'resource'",
+		}, []string{"scope_kind", "scope_name", "resource"},
+	)
 )
 
 func generateExponentialBuckets(count int) []float64 {
@@ -439,6 +447,21 @@ func ClearWalltimePolicyMetrics(policyName string) {
 	})
 }
 
+func ReportWalltimeInFlightCommittedResourceSeconds(scopeKind, scopeName, resource string, committedSeconds float64) {
+	WalltimeInFlightCommittedResourceSeconds.WithLabelValues(scopeKind, scopeName, resource).Set(committedSeconds)
+}
+
+func ClearWalltimeInFlightCommittedScope(scopeKind, scopeName string) {
+	WalltimeInFlightCommittedResourceSeconds.DeletePartialMatch(prometheus.Labels{
+		"scope_kind": scopeKind,
+		"scope_name": scopeName,
+	})
+}
+
+func ClearWalltimeInFlightCommittedResource(scopeKind, scopeName, resource string) {
+	WalltimeInFlightCommittedResourceSeconds.DeleteLabelValues(scopeKind, scopeName, resource)
+}
+
 func Register() {
 	metrics.Registry.MustRegister(
 		AdmissionAttemptsTotal,
@@ -463,5 +486,6 @@ func Register() {
 		ClusterQueueWeightedShare,
 		WorkloadWalltimeRemainingSeconds,
 		WalltimePolicyDecisionsTotal,
+		WalltimeInFlightCommittedResourceSeconds,
 	)
 }

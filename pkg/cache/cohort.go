@@ -17,13 +17,16 @@ limitations under the License.
 package cache
 
 import (
+	"maps"
+
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	"sigs.k8s.io/kueue/pkg/hierarchy"
 )
 
 // cohort is a set of ClusterQueues that can borrow resources from each other.
 type cohort struct {
-	Name string
+	Name   string
+	Labels map[string]string
 	hierarchy.Cohort[*clusterQueue, *cohort]
 
 	resourceNode ResourceNode
@@ -31,13 +34,14 @@ type cohort struct {
 
 func newCohort(name string) *cohort {
 	return &cohort{
-		name,
-		hierarchy.NewCohort[*clusterQueue, *cohort](),
-		NewResourceNode(),
+		Name:         name,
+		Cohort:       hierarchy.NewCohort[*clusterQueue, *cohort](),
+		resourceNode: NewResourceNode(),
 	}
 }
 
 func (c *cohort) updateCohort(cycleChecker hierarchy.CycleChecker, apiCohort *kueuealpha.Cohort, oldParent *cohort) error {
+	c.Labels = maps.Clone(apiCohort.Labels)
 	c.resourceNode.Quotas = createResourceQuotas(apiCohort.Spec.ResourceGroups)
 	if oldParent != nil && oldParent != c.Parent() {
 		// ignore error when old Cohort has cycle.

@@ -19,7 +19,8 @@ package cache
 import "sigs.k8s.io/kueue/pkg/hierarchy"
 
 type CohortSnapshot struct {
-	Name string
+	Name   string
+	Labels map[string]string
 
 	ResourceNode ResourceNode
 	hierarchy.Cohort[*ClusterQueueSnapshot, *CohortSnapshot]

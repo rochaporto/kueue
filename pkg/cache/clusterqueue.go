@@ -53,6 +53,7 @@ var (
 // holds admitted workloads.
 type clusterQueue struct {
 	Name              string
+	Labels            map[string]string
 	ResourceGroups    []ResourceGroup
 	Workloads         map[string]*workload.Info
 	WorkloadsNotReady sets.Set[string]
@@ -114,6 +115,7 @@ func (c *clusterQueue) parentHRN() hierarchicalResourceNode {
 
 type queue struct {
 	key                string
+	labels             map[string]string
 	reservingWorkloads int
 	admittedWorkloads  int
 	//TODO: rename this to better distinguish between reserved and "in use" quantities
@@ -146,6 +148,7 @@ var defaultPreemption = kueue.ClusterQueuePreemption{
 var defaultFlavorFungibility = kueue.FlavorFungibility{WhenCanBorrow: kueue.Borrow, WhenCanPreempt: kueue.TryNextFlavor}
 
 func (c *clusterQueue) updateClusterQueue(cycleChecker hierarchy.CycleChecker, in *kueue.ClusterQueue, resourceFlavors map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor, admissionChecks map[string]AdmissionCheck, oldParent *cohort) error {
+	c.Labels = maps.Clone(in.Labels)
 	if c.updateQuotasAndResourceGroups(in.Spec.ResourceGroups) || oldParent != c.Parent() {
 		if oldParent != nil && oldParent != c.Parent() {
 			// ignore error when old Cohort has cycle.
@@ -574,6 +577,7 @@ func (c *clusterQueue) addLocalQueue(q *kueue.LocalQueue) error {
 	// receiving the queue add event.
 	qImpl := &queue{
 		key:                qKey,
+		labels:             maps.Clone(q.Labels),
 		reservingWorkloads: 0,
 		usage:              make(resources.FlavorResourceQuantities),
 	}

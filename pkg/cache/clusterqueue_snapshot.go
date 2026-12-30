@@ -31,6 +31,8 @@ import (
 
 type ClusterQueueSnapshot struct {
 	Name              string
+	Labels            map[string]string
+	LocalQueueLabels  map[string]map[string]string
 	ResourceGroups    []ResourceGroup
 	Workloads         map[string]*workload.Info
 	WorkloadsNotReady sets.Set[string]

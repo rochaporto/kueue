@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/hierarchy"
@@ -34,8 +35,10 @@ import (
 
 type Snapshot struct {
 	hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]
-	ResourceFlavors          map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
-	InactiveClusterQueueSets sets.Set[string]
+	ResourceFlavors             map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
+	InactiveClusterQueueSets    sets.Set[string]
+	WalltimePolicies            []kueuealpha.WalltimePolicy
+	WorkloadPriorityClassLabels map[string]map[string]string
 }
 
 // RemoveWorkload removes a workload from its corresponding ClusterQueue and
@@ -92,6 +95,7 @@ func (c *Cache) Snapshot(ctx context.Context) (*Snapshot, error) {
 			continue
 		}
 		snap.AddCohort(cohort.Name)
+		snap.Cohorts[cohort.Name].Labels = maps.Clone(cohort.Labels)
 		snap.Cohorts[cohort.Name].ResourceNode = cohort.resourceNode.Clone()
 		if cohort.HasParent() {
 			snap.UpdateCohortEdge(cohort.Name, cohort.Parent().Name)
@@ -130,14 +134,27 @@ func (c *Cache) Snapshot(ctx context.Context) (*Snapshot, error) {
 		// Shallow copy is enough
 		snap.ResourceFlavors[name] = rf
 	}
+	if features.InFlightResourceTimeQuotasEnabled() {
+		snap.WalltimePolicies = c.snapshotWalltimePoliciesLocked()
+		snap.WorkloadPriorityClassLabels = c.snapshotWorkloadPriorityClassLabelsLocked()
+	}
 	return &snap, nil
 }
 
 // snapshotClusterQueue creates a copy of ClusterQueue that includes
 // references to immutable objects and deep copies of changing ones.
 func snapshotClusterQueue(c *clusterQueue) *ClusterQueueSnapshot {
+	var lqLabels map[string]map[string]string
+	if len(c.localQueues) > 0 {
+		lqLabels = make(map[string]map[string]string, len(c.localQueues))
+		for k, lq := range c.localQueues {
+			lqLabels[k] = maps.Clone(lq.labels)
+		}
+	}
 	cc := &ClusterQueueSnapshot{
 		Name:                          c.Name,
+		Labels:                        maps.Clone(c.Labels),
+		LocalQueueLabels:              lqLabels,
 		ResourceGroups:                make([]ResourceGroup, len(c.ResourceGroups)),
 		FlavorFungibility:             c.FlavorFungibility,
 		FairWeight:                    c.FairWeight,
