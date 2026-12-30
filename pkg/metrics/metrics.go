@@ -50,6 +50,11 @@ const (
 	CQStatusActive ClusterQueueStatus = "active"
 	// CQStatusTerminating means the clusterQueue is in pending deletion.
 	CQStatusTerminating ClusterQueueStatus = "terminating"
+
+	// WalltimePolicyDecisionActionInFlightHold is the action label recorded in
+	// kueue_walltime_policy_decisions_total when a workload is held (in Enforce mode)
+	// or audited (in Audit mode) due to a WalltimePolicy inFlightLimit.
+	WalltimePolicyDecisionActionInFlightHold = "in_flight_hold"
 )
 
 var (
@@ -271,6 +276,14 @@ the maximum possible share value.`,
 			Help:      "The total number of walltime policy decisions tracking Audit and Enforce defaults, rejections, and PolicyConflict events, per 'policy', 'mode', 'action', and 'reason'",
 		}, []string{"policy", "mode", "action", "reason"},
 	)
+
+	WalltimeInFlightCommittedResourceSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "walltime_inflight_committed_resource_seconds",
+			Help:      "The live committed in-flight resource-seconds across admitted workloads, per 'scope_kind', 'scope_name', and 'resource'",
+		}, []string{"scope_kind", "scope_name", "resource"},
+	)
 )
 
 func generateExponentialBuckets(count int) []float64 {
@@ -322,6 +335,7 @@ func ClearClusterQueueMetrics(cqName string) {
 	EvictedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
 	WorkloadWalltimeRemainingSeconds.DeletePartialMatch(prometheus.Labels{"clusterqueue": cqName})
+	ClearWalltimeInFlightScope("ClusterQueue", cqName)
 }
 
 func ReportClusterQueueStatus(cqName string, cqStatus ClusterQueueStatus) {
@@ -439,6 +453,21 @@ func ClearWalltimePolicyMetrics(policyName string) {
 	})
 }
 
+func ReportWalltimeInFlightCommitted(scopeKind, scopeName, resource string, committedSeconds float64) {
+	WalltimeInFlightCommittedResourceSeconds.WithLabelValues(scopeKind, scopeName, resource).Set(committedSeconds)
+}
+
+func DeleteWalltimeInFlightCommitted(scopeKind, scopeName, resource string) {
+	WalltimeInFlightCommittedResourceSeconds.DeleteLabelValues(scopeKind, scopeName, resource)
+}
+
+func ClearWalltimeInFlightScope(scopeKind, scopeName string) {
+	WalltimeInFlightCommittedResourceSeconds.DeletePartialMatch(prometheus.Labels{
+		"scope_kind": scopeKind,
+		"scope_name": scopeName,
+	})
+}
+
 func Register() {
 	metrics.Registry.MustRegister(
 		AdmissionAttemptsTotal,
@@ -463,5 +492,33 @@ func Register() {
 		ClusterQueueWeightedShare,
 		WorkloadWalltimeRemainingSeconds,
 		WalltimePolicyDecisionsTotal,
+		WalltimeInFlightCommittedResourceSeconds,
 	)
+}
+
+// Reset clears all registered Kueue metric vectors for clean test isolation.
+func Reset() {
+	AdmissionAttemptsTotal.Reset()
+	admissionAttemptDuration.Reset()
+	AdmissionCyclePreemptionSkips.Reset()
+	PendingWorkloads.Reset()
+	ReservingActiveWorkloads.Reset()
+	AdmittedActiveWorkloads.Reset()
+	QuotaReservedWorkloadsTotal.Reset()
+	quotaReservedWaitTime.Reset()
+	AdmittedWorkloadsTotal.Reset()
+	EvictedWorkloadsTotal.Reset()
+	PreemptedWorkloadsTotal.Reset()
+	admissionWaitTime.Reset()
+	admissionChecksWaitTime.Reset()
+	ClusterQueueResourceUsage.Reset()
+	ClusterQueueByStatus.Reset()
+	ClusterQueueResourceReservations.Reset()
+	ClusterQueueResourceNominalQuota.Reset()
+	ClusterQueueResourceBorrowingLimit.Reset()
+	ClusterQueueResourceLendingLimit.Reset()
+	ClusterQueueWeightedShare.Reset()
+	WorkloadWalltimeRemainingSeconds.Reset()
+	WalltimePolicyDecisionsTotal.Reset()
+	WalltimeInFlightCommittedResourceSeconds.Reset()
 }
