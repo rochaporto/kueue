@@ -30,22 +30,32 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/pod"
+	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/podset"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 type Webhook struct {
 	client                     client.Client
 	manageJobsWithoutQueueName bool
+	walltimeEvaluator          walltimeutil.Evaluator
+}
+
+func newWebhook(c client.Client, opts ...jobframework.Option) *Webhook {
+	options := jobframework.ProcessOptions(opts...)
+	return &Webhook{
+		client:                     c,
+		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
+		walltimeEvaluator:          options.WalltimeEvaluator,
+	}
 }
 
 func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
-	options := jobframework.ProcessOptions(opts...)
-	wh := &Webhook{
-		client:                     mgr.GetClient(),
-		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
-	}
+	wh := newWebhook(mgr.GetClient(), opts...)
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(&appsv1.StatefulSet{}).
 		WithDefaulter(wh).
@@ -80,6 +90,20 @@ func (wh *Webhook) Default(ctx context.Context, obj runtime.Object) error {
 	ss.Spec.Template.Annotations[pod.GroupTotalCountAnnotation] = fmt.Sprint(ptr.Deref(ss.Spec.Replicas, 1))
 	ss.Spec.Template.Annotations[pod.GroupFastAdmissionAnnotation] = "true"
 
+	_, hadMaxExecBefore := ss.Labels[constants.MaxExecTimeSecondsLabel]
+	if err := jobframework.ApplyDefaultWalltime(ctx, walltimeAdapter{ss}, wh.walltimeEvaluator); err != nil {
+		return err
+	}
+	if features.Enabled(features.WalltimePolicy) {
+		if maxExec, hasMaxExec := ss.Labels[constants.MaxExecTimeSecondsLabel]; hasMaxExec && (!hadMaxExecBefore || ss.Labels[constants.WalltimeLabel] == "") {
+			if _, hasTemplateWT := ss.Spec.Template.Labels[constants.WalltimeLabel]; !hasTemplateWT {
+				if _, hasTemplateME := ss.Spec.Template.Labels[constants.MaxExecTimeSecondsLabel]; !hasTemplateME {
+					ss.Spec.Template.Labels[constants.MaxExecTimeSecondsLabel] = maxExec
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -87,8 +111,15 @@ func (wh *Webhook) Default(ctx context.Context, obj runtime.Object) error {
 
 var _ webhook.CustomValidator = &Webhook{}
 
-func (wh *Webhook) ValidateCreate(context.Context, runtime.Object) (warnings admission.Warnings, err error) {
-	return nil, nil
+func (wh *Webhook) ValidateCreate(ctx context.Context, obj runtime.Object) (warnings admission.Warnings, err error) {
+	ss := fromObject(obj)
+	log := ctrl.LoggerFrom(ctx).WithName("statefulset-webhook")
+	log.V(5).Info("Validating create")
+	if !hasWalltimeOrQueueLabel(ss.Labels) {
+		return nil, nil
+	}
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, walltimeAdapter{ss}, wh.walltimeEvaluator)
+	return warnings, walltimeErrs.ToAggregate()
 }
 
 var (
@@ -130,6 +161,12 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Ob
 		statefulsetReplicasPath,
 	)...)
 
+	if hasWalltimeOrQueueLabel(oldStatefulSet.Labels) || hasWalltimeOrQueueLabel(newStatefulSet.Labels) {
+		walltimeWarns, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, walltimeAdapter{oldStatefulSet}, walltimeAdapter{newStatefulSet}, wh.walltimeEvaluator)
+		warnings = append(warnings, walltimeWarns...)
+		allErrs = append(allErrs, walltimeErrs...)
+	}
+
 	return warnings, allErrs.ToAggregate()
 }
 
@@ -141,3 +178,47 @@ func GetWorkloadName(statefulSetName string) string {
 	// Passing empty UID as it is not available before object creation
 	return jobframework.GetWorkloadNameForOwnerWithGVK(statefulSetName, "", gvk)
 }
+
+func hasWalltimeOrQueueLabel(labels map[string]string) bool {
+	if labels == nil {
+		return false
+	}
+	if labels[constants.QueueLabel] != "" {
+		return true
+	}
+	if _, ok := labels[constants.WalltimeLabel]; ok {
+		return true
+	}
+	_, ok := labels[constants.MaxExecTimeSecondsLabel]
+	return ok
+}
+
+type walltimeAdapter struct {
+	*StatefulSet
+}
+
+var _ jobframework.GenericJob = walltimeAdapter{}
+
+func (a walltimeAdapter) IsSuspended() bool { return false }
+
+func (a walltimeAdapter) Suspend() {}
+
+func (a walltimeAdapter) RunWithPodSetsInfo([]podset.PodSetInfo) error { return nil }
+
+func (a walltimeAdapter) RestorePodSetsInfo([]podset.PodSetInfo) bool { return false }
+
+func (a walltimeAdapter) Finished() (string, bool, bool) { return "", false, false }
+
+func (a walltimeAdapter) PodSets() []kueue.PodSet {
+	return []kueue.PodSet{
+		{
+			Name:     kueue.DefaultPodSetName,
+			Count:    ptr.Deref(a.Spec.Replicas, 1),
+			Template: *a.Spec.Template.DeepCopy(),
+		},
+	}
+}
+
+func (a walltimeAdapter) IsActive() bool { return false }
+
+func (a walltimeAdapter) PodsReady() bool { return false }

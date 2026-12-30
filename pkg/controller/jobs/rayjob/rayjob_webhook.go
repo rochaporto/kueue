@@ -30,6 +30,7 @@ import (
 
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework/webhook"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 var (
@@ -40,14 +41,20 @@ var (
 
 type RayJobWebhook struct {
 	manageJobsWithoutQueueName bool
+	walltimeEvaluator          walltimeutil.Evaluator
+}
+
+func newRayJobWebhook(opts ...jobframework.Option) *RayJobWebhook {
+	options := jobframework.ProcessOptions(opts...)
+	return &RayJobWebhook{
+		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
+		walltimeEvaluator:          options.WalltimeEvaluator,
+	}
 }
 
 // SetupRayJobWebhook configures the webhook for RayJob.
 func SetupRayJobWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
-	options := jobframework.ProcessOptions(opts...)
-	wh := &RayJobWebhook{
-		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
-	}
+	wh := newRayJobWebhook(opts...)
 	obj := &rayv1.RayJob{}
 	return webhook.WebhookManagedBy(mgr).
 		For(obj).
@@ -66,7 +73,7 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj runtime.Object) error {
 	log := ctrl.LoggerFrom(ctx).WithName("rayjob-webhook")
 	log.V(5).Info("Applying defaults", "job", klog.KObj(job))
 	jobframework.ApplyDefaultForSuspend((*RayJob)(job), w.manageJobsWithoutQueueName)
-	return nil
+	return jobframework.ApplyDefaultWalltime(ctx, (*RayJob)(job), w.walltimeEvaluator)
 }
 
 // +kubebuilder:webhook:path=/validate-ray-io-v1-rayjob,mutating=false,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayjobs,verbs=create;update,versions=v1,name=vrayjob.kb.io,admissionReviewVersions=v1
@@ -78,7 +85,10 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) 
 	job := obj.(*rayv1.RayJob)
 	log := ctrl.LoggerFrom(ctx).WithName("rayjob-webhook")
 	log.Info("Validating create", "job", klog.KObj(job))
-	return nil, w.validateCreate(job).ToAggregate()
+	allErrors := w.validateCreate(job)
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, (*RayJob)(job), w.walltimeEvaluator)
+	allErrors = append(allErrors, walltimeErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 func (w *RayJobWebhook) validateCreate(job *rayv1.RayJob) field.ErrorList {
@@ -100,22 +110,24 @@ func (w *RayJobWebhook) validateCreate(job *rayv1.RayJob) field.ErrorList {
 		}
 
 		clusterSpec := spec.RayClusterSpec
-		clusterSpecPath := specPath.Child("rayClusterSpec")
+		if clusterSpec != nil {
+			clusterSpecPath := specPath.Child("rayClusterSpec")
 
-		// Should not use auto scaler. Once the resources are reserved by queue the cluster should do it's best to use them.
-		if ptr.Deref(clusterSpec.EnableInTreeAutoscaling, false) {
-			allErrors = append(allErrors, field.Invalid(clusterSpecPath.Child("enableInTreeAutoscaling"), clusterSpec.EnableInTreeAutoscaling, "a kueue managed job should not use autoscaling"))
-		}
+			// Should not use auto scaler. Once the resources are reserved by queue the cluster should do it's best to use them.
+			if ptr.Deref(clusterSpec.EnableInTreeAutoscaling, false) {
+				allErrors = append(allErrors, field.Invalid(clusterSpecPath.Child("enableInTreeAutoscaling"), clusterSpec.EnableInTreeAutoscaling, "a kueue managed job should not use autoscaling"))
+			}
 
-		// Should limit the worker count to 8 - 1 (max podSets num - cluster head)
-		if len(clusterSpec.WorkerGroupSpecs) > 7 {
-			allErrors = append(allErrors, field.TooMany(clusterSpecPath.Child("workerGroupSpecs"), len(clusterSpec.WorkerGroupSpecs), 7))
-		}
+			// Should limit the worker count to 8 - 1 (max podSets num - cluster head)
+			if len(clusterSpec.WorkerGroupSpecs) > 7 {
+				allErrors = append(allErrors, field.TooMany(clusterSpecPath.Child("workerGroupSpecs"), len(clusterSpec.WorkerGroupSpecs), 7))
+			}
 
-		// None of the workerGroups should be named "head"
-		for i := range clusterSpec.WorkerGroupSpecs {
-			if clusterSpec.WorkerGroupSpecs[i].GroupName == headGroupPodSetName {
-				allErrors = append(allErrors, field.Forbidden(clusterSpecPath.Child("workerGroupSpecs").Index(i).Child("groupName"), fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)))
+			// None of the workerGroups should be named "head"
+			for i := range clusterSpec.WorkerGroupSpecs {
+				if clusterSpec.WorkerGroupSpecs[i].GroupName == headGroupPodSetName {
+					allErrors = append(allErrors, field.Forbidden(clusterSpecPath.Child("workerGroupSpecs").Index(i).Child("groupName"), fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)))
+				}
 			}
 		}
 	}
@@ -148,7 +160,9 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runti
 		log.Info("Validating update", "job", klog.KObj(newJob))
 		allErrors := jobframework.ValidateJobOnUpdate((*RayJob)(oldJob), (*RayJob)(newJob))
 		allErrors = append(allErrors, w.validateCreate(newJob)...)
-		return nil, allErrors.ToAggregate()
+		warnings, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, (*RayJob)(oldJob), (*RayJob)(newJob), w.walltimeEvaluator)
+		allErrors = append(allErrors, walltimeErrs...)
+		return warnings, allErrors.ToAggregate()
 	}
 	return nil, nil
 }

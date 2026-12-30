@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/queue"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 var (
@@ -47,17 +48,23 @@ type MpiJobWebhook struct {
 	kubeServerVersion          *kubeversion.ServerVersionFetcher
 	queues                     *queue.Manager
 	cache                      *cache.Cache
+	walltimeEvaluator          walltimeutil.Evaluator
 }
 
-// SetupMPIJobWebhook configures the webhook for MPIJob.
-func SetupMPIJobWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
+func newMPIJobWebhook(opts ...jobframework.Option) *MpiJobWebhook {
 	options := jobframework.ProcessOptions(opts...)
-	wh := &MpiJobWebhook{
+	return &MpiJobWebhook{
 		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
 		kubeServerVersion:          options.KubeServerVersion,
 		queues:                     options.Queues,
 		cache:                      options.Cache,
+		walltimeEvaluator:          options.WalltimeEvaluator,
 	}
+}
+
+// SetupMPIJobWebhook configures the webhook for MPIJob.
+func SetupMPIJobWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
+	wh := newMPIJobWebhook(opts...)
 	obj := &v2beta1.MPIJob{}
 	return webhook.WebhookManagedBy(mgr).
 		For(obj).
@@ -77,6 +84,9 @@ func (w *MpiJobWebhook) Default(ctx context.Context, obj runtime.Object) error {
 	log.V(5).Info("Applying defaults", "mpijob", klog.KObj(mpiJob))
 
 	jobframework.ApplyDefaultForSuspend(mpiJob, w.manageJobsWithoutQueueName)
+	if err := jobframework.ApplyDefaultWalltime(ctx, mpiJob, w.walltimeEvaluator); err != nil {
+		return err
+	}
 
 	if canDefaultManagedBy(mpiJob.Spec.RunPolicy.ManagedBy) {
 		localQueueName, found := mpiJob.Labels[constants.QueueLabel]
@@ -114,7 +124,10 @@ func (w *MpiJobWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) 
 	mpiJob := fromObject(obj)
 	log := ctrl.LoggerFrom(ctx).WithName("mpijob-webhook")
 	log.Info("Validating create", "mpijob", klog.KObj(mpiJob))
-	return nil, w.validateCommon(mpiJob).ToAggregate()
+	allErrs := w.validateCommon(mpiJob)
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, mpiJob, w.walltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -125,7 +138,9 @@ func (w *MpiJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runti
 	log.Info("Validating update", "mpijob", klog.KObj(newMpiJob))
 	allErrs := jobframework.ValidateJobOnUpdate(oldMpiJob, newMpiJob)
 	allErrs = append(allErrs, w.validateCommon(newMpiJob)...)
-	return nil, allErrs.ToAggregate()
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, oldMpiJob, newMpiJob, w.walltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

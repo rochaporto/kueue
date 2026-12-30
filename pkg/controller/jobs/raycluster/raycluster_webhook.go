@@ -27,6 +27,7 @@ import (
 
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework/webhook"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 var (
@@ -37,17 +38,20 @@ var (
 
 type RayClusterWebhook struct {
 	manageJobsWithoutQueueName bool
+	walltimeEvaluator          walltimeutil.Evaluator
+}
+
+func newRayClusterWebhook(opts ...jobframework.Option) *RayClusterWebhook {
+	options := jobframework.ProcessOptions(opts...)
+	return &RayClusterWebhook{
+		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
+		walltimeEvaluator:          options.WalltimeEvaluator,
+	}
 }
 
 // SetupRayClusterWebhook configures the webhook for rayv1 RayCluster.
 func SetupRayClusterWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
-	options := jobframework.ProcessOptions(opts...)
-	for _, opt := range opts {
-		opt(&options)
-	}
-	wh := &RayClusterWebhook{
-		manageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
-	}
+	wh := newRayClusterWebhook(opts...)
 	obj := &rayv1.RayCluster{}
 	return webhook.WebhookManagedBy(mgr).
 		For(obj).
@@ -66,7 +70,7 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj runtime.Object) err
 	log := ctrl.LoggerFrom(ctx).WithName("raycluster-webhook")
 	log.V(10).Info("Applying defaults", "job", klog.KObj(job))
 	jobframework.ApplyDefaultForSuspend(job, w.manageJobsWithoutQueueName)
-	return nil
+	return jobframework.ApplyDefaultWalltime(ctx, job, w.walltimeEvaluator)
 }
 
 // +kubebuilder:webhook:path=/validate-ray-io-v1-raycluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create;update,versions=v1,name=vraycluster.kb.io,admissionReviewVersions=v1
@@ -78,7 +82,10 @@ func (w *RayClusterWebhook) ValidateCreate(ctx context.Context, obj runtime.Obje
 	job := obj.(*rayv1.RayCluster)
 	log := ctrl.LoggerFrom(ctx).WithName("raycluster-webhook")
 	log.V(10).Info("Validating create", "job", klog.KObj(job))
-	return nil, w.validateCreate(job).ToAggregate()
+	allErrors := w.validateCreate(job)
+	warnings, walltimeErrs := jobframework.ValidateWalltimeOnCreate(ctx, (*RayCluster)(job), w.walltimeEvaluator)
+	allErrors = append(allErrors, walltimeErrs...)
+	return warnings, allErrors.ToAggregate()
 }
 
 func (w *RayClusterWebhook) validateCreate(job *rayv1.RayCluster) field.ErrorList {
@@ -133,7 +140,9 @@ func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj r
 		log.Info("Validating update", "job", klog.KObj(newJob))
 		allErrors := jobframework.ValidateJobOnUpdate((*RayCluster)(oldJob), (*RayCluster)(newJob))
 		allErrors = append(allErrors, w.validateCreate(newJob)...)
-		return nil, allErrors.ToAggregate()
+		warnings, walltimeErrs := jobframework.ValidateWalltimeOnUpdate(ctx, (*RayCluster)(oldJob), (*RayCluster)(newJob), w.walltimeEvaluator)
+		allErrors = append(allErrors, walltimeErrs...)
+		return warnings, allErrors.ToAggregate()
 	}
 	return nil, nil
 }
