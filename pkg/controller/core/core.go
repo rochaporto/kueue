@@ -34,6 +34,13 @@ const (
 // SetupControllers sets up the core controllers. It returns the name of the
 // controller that failed to create and an error, if any.
 func SetupControllers(mgr ctrl.Manager, qManager *queue.Manager, cc *cache.Cache, cfg *configapi.Configuration) (string, error) {
+	return SetupControllersWithOptions(mgr, qManager, cc, cfg)
+}
+
+// SetupControllersWithOptions sets up the core controllers with additional
+// WorkloadReconciler options. It returns the name of the controller that failed
+// to create and an error, if any.
+func SetupControllersWithOptions(mgr ctrl.Manager, qManager *queue.Manager, cc *cache.Cache, cfg *configapi.Configuration, opts ...Option) (string, error) {
 	rfRec := NewResourceFlavorReconciler(mgr.GetClient(), qManager, cc)
 	if err := rfRec.SetupWithManager(mgr, cfg); err != nil {
 		return "ResourceFlavor", err
@@ -76,14 +83,38 @@ func SetupControllers(mgr ctrl.Manager, qManager *queue.Manager, cc *cache.Cache
 		return "Cohort", err
 	}
 
-	if err := NewWorkloadReconciler(mgr.GetClient(), qManager, cc,
-		mgr.GetEventRecorderFor(constants.WorkloadControllerName),
-		WithWorkloadUpdateWatchers(qRec, cqRec),
-		WithWaitForPodsReady(waitForPodsReady(cfg.WaitForPodsReady)),
-	).SetupWithManager(mgr, cfg); err != nil {
+	if err := newCoreWorkloadReconciler(mgr, qManager, cc, cfg, qRec, cqRec, opts...).SetupWithManager(mgr, cfg); err != nil {
 		return "Workload", err
 	}
 	return "", nil
+}
+
+func newCoreWorkloadReconciler(
+	mgr ctrl.Manager,
+	qManager *queue.Manager,
+	cc *cache.Cache,
+	cfg *configapi.Configuration,
+	qRec *LocalQueueReconciler,
+	cqRec *ClusterQueueReconciler,
+	opts ...Option,
+) *WorkloadReconciler {
+	workloadOpts := make([]Option, 0, 2+len(opts))
+	workloadOpts = append(workloadOpts,
+		WithWorkloadUpdateWatchers(qRec, cqRec),
+		WithWaitForPodsReady(waitForPodsReady(cfg.WaitForPodsReady)),
+	)
+	for _, opt := range opts {
+		if opt != nil {
+			workloadOpts = append(workloadOpts, opt)
+		}
+	}
+	return NewWorkloadReconciler(
+		mgr.GetClient(),
+		qManager,
+		cc,
+		mgr.GetEventRecorderFor(constants.WorkloadControllerName),
+		workloadOpts...,
+	)
 }
 
 func waitForPodsReady(cfg *configapi.WaitForPodsReady) *waitForPodsReadyConfig {
