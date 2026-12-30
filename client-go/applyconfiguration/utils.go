@@ -37,12 +37,26 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=kueue.x-k8s.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("DurationLimits"):
+		return &kueuev1alpha1.DurationLimitsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("PolicyTargetReference"):
+		return &kueuev1alpha1.PolicyTargetReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("PolicyTargetSelector"):
+		return &kueuev1alpha1.PolicyTargetSelectorApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ResourceTimeLimit"):
+		return &kueuev1alpha1.ResourceTimeLimitApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Topology"):
 		return &kueuev1alpha1.TopologyApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("TopologyLevel"):
 		return &kueuev1alpha1.TopologyLevelApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("TopologySpec"):
 		return &kueuev1alpha1.TopologySpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("WalltimePolicy"):
+		return &kueuev1alpha1.WalltimePolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("WalltimePolicySpec"):
+		return &kueuev1alpha1.WalltimePolicySpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("WalltimePolicyStatus"):
+		return &kueuev1alpha1.WalltimePolicyStatusApplyConfiguration{}
 
 		// Group=kueue.x-k8s.io, Version=v1beta1
 	case v1beta1.SchemeGroupVersion.WithKind("Admission"):

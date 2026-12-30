@@ -31,6 +31,10 @@ func (c *FakeKueueV1alpha1) Topologies() v1alpha1.TopologyInterface {
 	return &FakeTopologies{c}
 }
 
+func (c *FakeKueueV1alpha1) WalltimePolicies() v1alpha1.WalltimePolicyInterface {
+	return &FakeWalltimePolicies{c}
+}
+
 // RESTClient returns a RESTClient that is used to communicate
 // with API server by this client implementation.
 func (c *FakeKueueV1alpha1) RESTClient() rest.Interface {
