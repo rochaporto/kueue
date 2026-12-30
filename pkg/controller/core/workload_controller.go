@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -48,10 +49,12 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/cache"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/queue"
 	utilac "sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -70,6 +73,7 @@ type waitForPodsReadyConfig struct {
 type options struct {
 	watchers               []WorkloadUpdateWatcher
 	waitForPodsReadyConfig *waitForPodsReadyConfig
+	walltimeEvaluator      walltimeutil.Evaluator
 }
 
 // Option configures the reconciler.
@@ -89,6 +93,14 @@ func WithWorkloadUpdateWatchers(value ...WorkloadUpdateWatcher) Option {
 	}
 }
 
+// WithWalltimeEvaluator configures the walltime policy evaluator used to
+// resolve pre-expiry warning lead times. If nil or omitted, a NoopEvaluator is used.
+func WithWalltimeEvaluator(eval walltimeutil.Evaluator) Option {
+	return func(o *options) {
+		o.walltimeEvaluator = eval
+	}
+}
+
 var defaultOptions = options{}
 
 type WorkloadUpdateWatcher interface {
@@ -97,14 +109,16 @@ type WorkloadUpdateWatcher interface {
 
 // WorkloadReconciler reconciles a Workload object
 type WorkloadReconciler struct {
-	log              logr.Logger
-	queues           *queue.Manager
-	cache            *cache.Cache
-	client           client.Client
-	watchers         []WorkloadUpdateWatcher
-	waitForPodsReady *waitForPodsReadyConfig
-	recorder         record.EventRecorder
-	clock            clock.Clock
+	log               logr.Logger
+	queues            *queue.Manager
+	cache             *cache.Cache
+	client            client.Client
+	watchers          []WorkloadUpdateWatcher
+	waitForPodsReady  *waitForPodsReadyConfig
+	recorder          record.EventRecorder
+	clock             clock.Clock
+	walltimeEvaluator walltimeutil.Evaluator
+	walltimeWarnings  *walltimeWarningTracker
 }
 
 func NewWorkloadReconciler(client client.Client, queues *queue.Manager, cache *cache.Cache, recorder record.EventRecorder, opts ...Option) *WorkloadReconciler {
@@ -113,15 +127,22 @@ func NewWorkloadReconciler(client client.Client, queues *queue.Manager, cache *c
 		opt(&options)
 	}
 
+	walltimeEval := options.walltimeEvaluator
+	if walltimeEval == nil {
+		walltimeEval = walltimeutil.NoopEvaluator{}
+	}
+
 	return &WorkloadReconciler{
-		log:              ctrl.Log.WithName("workload-reconciler"),
-		client:           client,
-		queues:           queues,
-		cache:            cache,
-		watchers:         options.watchers,
-		waitForPodsReady: options.waitForPodsReadyConfig,
-		recorder:         recorder,
-		clock:            realClock,
+		log:               ctrl.Log.WithName("workload-reconciler"),
+		client:            client,
+		queues:            queues,
+		cache:             cache,
+		watchers:          options.watchers,
+		waitForPodsReady:  options.waitForPodsReadyConfig,
+		recorder:          recorder,
+		clock:             realClock,
+		walltimeEvaluator: walltimeEval,
+		walltimeWarnings:  newWalltimeWarningTracker(),
 	}
 }
 
@@ -135,6 +156,9 @@ func NewWorkloadReconciler(client client.Client, queues *queue.Manager, cache *c
 func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var wl kueue.Workload
 	if err := r.client.Get(ctx, req.NamespacedName, &wl); err != nil {
+		if apierrors.IsNotFound(err) && features.Enabled(features.WalltimePolicy) {
+			r.clearWalltimeRuntimeState(req.Namespace, req.Name)
+		}
 		// we'll ignore not-found errors, since there is nothing to do.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -143,10 +167,16 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	log.V(2).Info("Reconciling Workload")
 
 	if len(wl.ObjectMeta.OwnerReferences) == 0 && !wl.DeletionTimestamp.IsZero() {
+		if features.Enabled(features.WalltimePolicy) {
+			r.clearWalltimeRuntimeState(wl.Namespace, wl.Name)
+		}
 		return ctrl.Result{}, workload.RemoveFinalizer(ctx, r.client, &wl)
 	}
 
 	if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadFinished) {
+		if features.Enabled(features.WalltimePolicy) {
+			r.clearWalltimeRuntimeState(wl.Namespace, wl.Name)
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -154,6 +184,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadDeactivationTarget) {
 			wl.Spec.Active = ptr.To(false)
 			err := r.client.Update(ctx, &wl)
+			if err == nil && features.Enabled(features.WalltimePolicy) {
+				if clearErr := r.clearWalltimeOnNonRunning(ctx, &wl); clearErr != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(clearErr)
+				}
+			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 
@@ -210,6 +245,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			if evicted && wl.Status.Admission != nil {
 				workload.ReportEvictedWorkload(r.recorder, &wl, string(wl.Status.Admission.ClusterQueue), reason, message)
 			}
+			if features.Enabled(features.WalltimePolicy) {
+				if err := r.clearWalltimeOnNonRunning(ctx, &wl); err != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(err)
+				}
+			}
 			return ctrl.Result{}, nil
 		}
 	}
@@ -257,20 +297,42 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			r.recorder.Eventf(&wl, corev1.EventTypeNormal, "Admitted", "Admitted by ClusterQueue %v, wait time since reservation was %.0fs", wl.Status.Admission.ClusterQueue, quotaReservedWaitTime.Seconds())
 			metrics.AdmittedWorkload(kueue.ClusterQueueReference(cqName), queuedWaitTime)
 			metrics.AdmissionChecksWaitTime(kueue.ClusterQueueReference(cqName), quotaReservedWaitTime)
+			if features.Enabled(features.WalltimePolicy) {
+				recheckAfter, err := r.reconcileWalltime(ctx, &wl)
+				if err != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(err)
+				}
+				return ctrl.Result{RequeueAfter: recheckAfter}, nil
+			}
 		}
 		return ctrl.Result{}, nil
 	}
 
 	if workload.HasQuotaReservation(&wl) {
 		if evictionTriggered, err := r.reconcileCheckBasedEviction(ctx, &wl); evictionTriggered || err != nil {
+			if err == nil && evictionTriggered && features.Enabled(features.WalltimePolicy) {
+				if clearErr := r.clearWalltimeOnNonRunning(ctx, &wl); clearErr != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(clearErr)
+				}
+			}
 			return ctrl.Result{}, err
 		}
 
 		if updated, err := r.reconcileOnLocalQueueActiveState(ctx, &wl, lqExists, &lq); updated || err != nil {
+			if err == nil && updated && features.Enabled(features.WalltimePolicy) && (!workload.IsAdmitted(&wl) || workload.IsEvicted(&wl)) {
+				if clearErr := r.clearWalltimeOnNonRunning(ctx, &wl); clearErr != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(clearErr)
+				}
+			}
 			return ctrl.Result{}, err
 		}
 
 		if updated, err := r.reconcileOnClusterQueueActiveState(ctx, &wl, cqName); updated || err != nil {
+			if err == nil && updated && features.Enabled(features.WalltimePolicy) && (!workload.IsAdmitted(&wl) || workload.IsEvicted(&wl)) {
+				if clearErr := r.clearWalltimeOnNonRunning(ctx, &wl); clearErr != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(clearErr)
+				}
+			}
 			return ctrl.Result{}, err
 		}
 
@@ -283,37 +345,46 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 
-		// get the minimun non-zero value
-		recheckAfter := min(podsReadyRecheckAfter, maxExecRecheckAfter)
-		if recheckAfter == 0 {
-			recheckAfter = max(podsReadyRecheckAfter, maxExecRecheckAfter)
+		var walltimeRecheckAfter time.Duration
+		if features.Enabled(features.WalltimePolicy) {
+			walltimeRecheckAfter, err = r.reconcileWalltime(ctx, &wl)
+			if err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
 		}
+
+		recheckAfter := minNonZeroDuration(podsReadyRecheckAfter, maxExecRecheckAfter, walltimeRecheckAfter)
 		return ctrl.Result{RequeueAfter: recheckAfter}, nil
 	}
 
+	var inadmissibleErr error
 	switch {
 	case !lqExists:
 		log.V(3).Info("Workload is inadmissible because of missing LocalQueue", "localQueue", klog.KRef(wl.Namespace, wl.Spec.QueueName))
 		if workload.UnsetQuotaReservationWithCondition(&wl, kueue.WorkloadInadmissible, fmt.Sprintf("LocalQueue %s doesn't exist", wl.Spec.QueueName), r.clock.Now()) {
-			err := workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+			inadmissibleErr = workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
 		}
 	case !lqActive:
 		log.V(3).Info("Workload is inadmissible because of stopped LocalQueue", "localQueue", klog.KRef(wl.Namespace, wl.Spec.QueueName))
 		if workload.UnsetQuotaReservationWithCondition(&wl, kueue.WorkloadInadmissible, fmt.Sprintf("LocalQueue %s is inactive", wl.Spec.QueueName), r.clock.Now()) {
-			err := workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+			inadmissibleErr = workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
 		}
 	case !cqOk:
 		log.V(3).Info("Workload is inadmissible because of missing ClusterQueue", "clusterQueue", klog.KRef("", cqName))
 		if workload.UnsetQuotaReservationWithCondition(&wl, kueue.WorkloadInadmissible, fmt.Sprintf("ClusterQueue %s doesn't exist", cqName), r.clock.Now()) {
-			err := workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+			inadmissibleErr = workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
 		}
 	case !r.cache.ClusterQueueActive(cqName):
 		log.V(3).Info("Workload is inadmissible because ClusterQueue is inactive", "clusterQueue", klog.KRef("", cqName))
 		if workload.UnsetQuotaReservationWithCondition(&wl, kueue.WorkloadInadmissible, fmt.Sprintf("ClusterQueue %s is inactive", cqName), r.clock.Now()) {
-			err := workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
+			inadmissibleErr = workload.ApplyAdmissionStatus(ctx, r.client, &wl, true)
+		}
+	}
+	if inadmissibleErr != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(inadmissibleErr)
+	}
+	if features.Enabled(features.WalltimePolicy) {
+		if err := r.clearWalltimeOnNonRunning(ctx, &wl); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
@@ -641,6 +712,10 @@ func (r *WorkloadReconciler) Delete(e event.DeleteEvent) bool {
 	// workload was in the queues and should be cleared from them.
 	r.queues.DeleteWorkload(wl)
 
+	if features.Enabled(features.WalltimePolicy) {
+		r.clearWalltimeRuntimeState(wl.Namespace, wl.Name)
+	}
+
 	return true
 }
 
@@ -677,6 +752,11 @@ func (r *WorkloadReconciler) Update(e event.UpdateEvent) bool {
 	wlCopy := wl.DeepCopy()
 	// We do not handle old workload here as it will be deleted or replaced by new one anyway.
 	workload.AdjustResources(ctrl.LoggerInto(ctx, log), r.client, wlCopy)
+
+	if features.Enabled(features.WalltimePolicy) &&
+		(status == workload.StatusFinished || !active || workload.IsEvicted(wl) || (workload.IsAdmitted(oldWl) && !workload.IsAdmitted(wl))) {
+		r.clearWalltimeRuntimeState(wl.Namespace, wl.Name)
+	}
 
 	switch {
 	case status == workload.StatusFinished || !active:
