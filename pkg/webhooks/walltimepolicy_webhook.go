@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	maxPerJobEntries = 64
+	maxResourceTimeLimitEntries = 64
 )
 
 var (
@@ -126,7 +126,24 @@ func ValidateWalltimePolicy(wp *kueuealpha.WalltimePolicy) field.ErrorList {
 		allErrs = append(allErrs, validateWalltimePolicyDuration(spec.Duration, targetKind, durationPath)...)
 	}
 
-	allErrs = append(allErrs, validateWalltimePolicyMaxPerJob(spec.MaxPerJob, spec.Duration, specPath.Child("maxPerJob"), durationPath)...)
+	inFlightLimitPath := specPath.Child("inFlightLimit")
+	hasEnabledInFlightLimit := false
+	var inFlightErrs field.ErrorList
+	if len(spec.InFlightLimit) > 0 {
+		if !features.InFlightResourceTimeQuotasEnabled() {
+			inFlightErrs = append(inFlightErrs, field.Forbidden(
+				inFlightLimitPath,
+				fmt.Sprintf("feature gate %s is not enabled", features.InFlightResourceTimeQuotas),
+			))
+		} else {
+			hasEnabledInFlightLimit = true
+			inFlightErrs = append(inFlightErrs, validateResourceTimeLimits(spec.InFlightLimit, inFlightLimitPath)...)
+		}
+	}
+
+	allErrs = append(allErrs, validateDurationDefaultRequired(spec.Duration, durationPath, len(spec.MaxPerJob) > 0, hasEnabledInFlightLimit)...)
+	allErrs = append(allErrs, validateResourceTimeLimits(spec.MaxPerJob, specPath.Child("maxPerJob"))...)
+	allErrs = append(allErrs, inFlightErrs...)
 
 	return allErrs
 }
@@ -297,33 +314,51 @@ func validateWalltimePolicyDuration(d *kueuealpha.DurationLimits, targetKind kue
 	return allErrs
 }
 
-func validateWalltimePolicyMaxPerJob(
-	limits []kueuealpha.ResourceTimeLimit,
+func validateDurationDefaultRequired(
 	duration *kueuealpha.DurationLimits,
-	maxPerJobPath *field.Path,
 	durationPath *field.Path,
+	hasMaxPerJob bool,
+	hasInFlightLimit bool,
 ) field.ErrorList {
+	var reasonField string
+	switch {
+	case hasMaxPerJob && hasInFlightLimit:
+		reasonField = "maxPerJob or inFlightLimit"
+	case hasMaxPerJob:
+		reasonField = "maxPerJob"
+	case hasInFlightLimit:
+		reasonField = "inFlightLimit"
+	default:
+		return nil
+	}
+
+	switch {
+	case duration == nil:
+		return field.ErrorList{
+			field.Required(durationPath, fmt.Sprintf("duration.defaultSeconds must be set when %s is configured", reasonField)),
+		}
+	case duration.DefaultSeconds == nil:
+		return field.ErrorList{
+			field.Required(durationPath.Child("defaultSeconds"), fmt.Sprintf("defaultSeconds must be set when %s is configured", reasonField)),
+		}
+	default:
+		return nil
+	}
+}
+
+func validateResourceTimeLimits(limits []kueuealpha.ResourceTimeLimit, fldPath *field.Path) field.ErrorList {
 	if len(limits) == 0 {
 		return nil
 	}
 
 	var allErrs field.ErrorList
-
-	// Cross-field invariant: duration.defaultSeconds is required whenever maxPerJob is configured.
-	switch {
-	case duration == nil:
-		allErrs = append(allErrs, field.Required(durationPath, "duration.defaultSeconds must be set when maxPerJob is configured"))
-	case duration.DefaultSeconds == nil:
-		allErrs = append(allErrs, field.Required(durationPath.Child("defaultSeconds"), "defaultSeconds must be set when maxPerJob is configured"))
-	}
-
-	if len(limits) > maxPerJobEntries {
-		allErrs = append(allErrs, field.TooMany(maxPerJobPath, len(limits), maxPerJobEntries))
+	if len(limits) > maxResourceTimeLimitEntries {
+		allErrs = append(allErrs, field.TooMany(fldPath, len(limits), maxResourceTimeLimitEntries))
 	}
 
 	seen := sets.New[corev1.ResourceName]()
 	for i, limit := range limits {
-		entryPath := maxPerJobPath.Index(i)
+		entryPath := fldPath.Index(i)
 		namePath := entryPath.Child("name")
 		if limit.Name == "" {
 			allErrs = append(allErrs, field.Required(namePath, "resource name must be specified"))

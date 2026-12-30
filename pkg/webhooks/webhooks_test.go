@@ -302,3 +302,74 @@ func TestSetupWalltimePolicyEnabledSharedResolver(t *testing.T) {
 		t.Errorf("Workload validating webhook allowed workload with 7200s > MaxSeconds 3600s")
 	}
 }
+
+func TestSetupInFlightResourceTimeQuotasEnforcement(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+	features.SetFeatureGateDuringTest(t, features.InFlightResourceTimeQuotas, true)
+
+	lq := &kueue.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "team-lq",
+			Namespace: "team-ns",
+			Labels:    map[string]string{"tier": "standard"},
+		},
+		Spec: kueue.LocalQueueSpec{ClusterQueue: "gpu-cq"},
+	}
+	cq := &kueue.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-cq"},
+	}
+	wp := &kueuealpha.WalltimePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "standard-inflight"},
+		Spec: kueuealpha.WalltimePolicySpec{
+			EnforcementMode: ptr.To(kueuealpha.EnforcementModeEnforce),
+			TargetSelector: &kueuealpha.PolicyTargetSelector{
+				Kind: kueuealpha.PolicyTargetKindLocalQueue,
+				LabelSelector: metav1.LabelSelector{
+					MatchLabels: map[string]string{"tier": "standard"},
+				},
+			},
+			Duration: &kueuealpha.DurationLimits{
+				DefaultSeconds: ptr.To[int32](14400),
+			},
+			InFlightLimit: []kueuealpha.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+			},
+		},
+	}
+
+	mgr := newFakeWebhookManager(t, lq, cq, wp)
+	failed, err := Setup(mgr)
+	if err != nil {
+		t.Fatalf("Setup() unexpected error (failed=%q): %v", failed, err)
+	}
+
+	// WalltimePolicy validating webhook rejects inFlightLimit without duration.defaultSeconds.
+	wpHandler := mgr.server.handlers["/validate-kueue-x-k8s-io-v1alpha1-walltimepolicy"]
+	badWP := &kueuealpha.WalltimePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-inflight"},
+		Spec: kueuealpha.WalltimePolicySpec{
+			TargetRef: &kueuealpha.PolicyTargetReference{
+				Kind: kueuealpha.PolicyTargetKindClusterQueue,
+				Name: "gpu-cq",
+			},
+			InFlightLimit: []kueuealpha.ResourceTimeLimit{
+				{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+			},
+		},
+	}
+	if wpResp := invokeAdmissionWebhook(t, wpHandler, admissionv1.Create, badWP); wpResp.Response.Allowed {
+		t.Errorf("WalltimePolicy webhook allowed inFlightLimit without duration.defaultSeconds")
+	}
+
+	// Workload validating webhook rejects nil maximumExecutionTimeSeconds under Enforce inFlightLimit.
+	wlValidateHandler := mgr.server.handlers["/validate-kueue-x-k8s-io-v1beta1-workload"]
+	unboundedWL := &kueue.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-unbounded", Namespace: "team-ns"},
+		Spec: kueue.WorkloadSpec{
+			QueueName: "team-lq",
+		},
+	}
+	if wlResp := invokeAdmissionWebhook(t, wlValidateHandler, admissionv1.Create, unboundedWL); wlResp.Response.Allowed {
+		t.Errorf("Workload validating webhook allowed nil maximumExecutionTimeSeconds under Enforce inFlightLimit policy")
+	}
+}
