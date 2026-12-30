@@ -523,7 +523,7 @@ func violationFieldPath(rawField string) *field.Path {
 	switch strings.TrimSpace(rawField) {
 	case "duration", "spec.maximumExecutionTimeSeconds", "maximumExecutionTimeSeconds":
 		return field.NewPath("spec", "maximumExecutionTimeSeconds")
-	case "gracePeriod", "gracePeriodSeconds", "terminationGracePeriodSeconds", "maxPerJob", "resources", "spec.podSets":
+	case "gracePeriod", "gracePeriodSeconds", "duration.gracePeriodSeconds", "terminationGracePeriodSeconds", "maxPerJob", "resources", "spec.podSets":
 		return field.NewPath("spec", "podSets")
 	case "", "policyConflict", "policy":
 		return field.NewPath("spec")
