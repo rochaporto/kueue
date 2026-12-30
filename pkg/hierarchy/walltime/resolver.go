@@ -77,6 +77,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, queueName, priorityCl
 				return EffectivePolicy{}, fmt.Errorf("getting LocalQueue %s/%s: %w", namespace, queueName, err)
 			}
 		} else {
+			hierarchy.LocalQueueScope = NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, lq.Namespace, lq.Name)
 			if err := attachTierPolicy(
 				policies,
 				kueuealpha.PolicyTargetKindLocalQueue,
@@ -97,6 +98,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, queueName, priorityCl
 						return EffectivePolicy{}, fmt.Errorf("getting ClusterQueue %s: %w", cqName, err)
 					}
 				} else {
+					hierarchy.ClusterQueueScope = NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", cq.Name)
 					if err := attachTierPolicy(
 						policies,
 						kueuealpha.PolicyTargetKindClusterQueue,
@@ -128,6 +130,7 @@ func (r *Resolver) Resolve(ctx context.Context, namespace, queueName, priorityCl
 				return EffectivePolicy{}, fmt.Errorf("getting WorkloadPriorityClass %s: %w", priorityClassName, err)
 			}
 		} else {
+			hierarchy.WorkloadPriorityClassScope = NewInFlightScopeKey(kueuealpha.PolicyTargetKindWorkloadPriorityClass, "", wpc.Name)
 			if err := attachTierPolicy(
 				policies,
 				kueuealpha.PolicyTargetKindWorkloadPriorityClass,
@@ -181,6 +184,7 @@ func (r *Resolver) walkCohorts(
 				}
 				if matchedPolicy != nil {
 					hierarchy.Cohorts = append(hierarchy.Cohorts, matchedPolicy)
+					hierarchy.CohortScopes = append(hierarchy.CohortScopes, NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", cohortName))
 				}
 				break
 			}
@@ -201,6 +205,7 @@ func (r *Resolver) walkCohorts(
 		}
 		if matchedPolicy != nil {
 			hierarchy.Cohorts = append(hierarchy.Cohorts, matchedPolicy)
+			hierarchy.CohortScopes = append(hierarchy.CohortScopes, NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", cohort.Name))
 		}
 
 		cohortName = cohort.Spec.Parent
@@ -267,4 +272,39 @@ func (r *Resolver) ResolveWarningLeadTime(ctx context.Context, namespace, queueN
 		return 0, nil
 	}
 	return time.Duration(effective.WarningLeadTimeSeconds.Seconds) * time.Second, nil
+}
+
+// ResolveInFlightPolicies walks LocalQueue -> ClusterQueue -> ancestor Cohorts ->
+// WorkloadPriorityClass and returns all governing ScopedInFlightPolicy bindings
+// (with independent per-object InFlightScopeKeys for targetSelector matches)
+// alongside any target-level PolicyConflicts.
+func (r *Resolver) ResolveInFlightPolicies(ctx context.Context, namespace, queueName, priorityClassName string) ([]ScopedInFlightPolicy, []PolicyConflict, error) {
+	effective, err := r.Resolve(ctx, namespace, queueName, priorityClassName)
+	if err != nil {
+		return nil, nil, err
+	}
+	return effective.InFlightPolicies, effective.Conflicts, nil
+}
+
+// HasEnforcedInFlightLimit resolves the workload hierarchy and reports whether
+// any governing Enforce-mode WalltimePolicy configures spec.inFlightLimit.
+// On Enforce-mode PolicyConflict it fails closed by returning a *PolicyConflictError
+// wrapping ErrPolicyConflict.
+func (r *Resolver) HasEnforcedInFlightLimit(ctx context.Context, namespace, queueName, priorityClassName string) (bool, error) {
+	effective, err := r.Resolve(ctx, namespace, queueName, priorityClassName)
+	if err != nil {
+		return false, err
+	}
+
+	var enforceConflicts []PolicyConflict
+	for _, c := range effective.Conflicts {
+		if c.EffectiveEnforcementMode() == kueuealpha.EnforcementModeEnforce {
+			enforceConflicts = append(enforceConflicts, c)
+		}
+	}
+	if len(enforceConflicts) > 0 {
+		return false, &PolicyConflictError{Conflicts: enforceConflicts}
+	}
+
+	return effective.HasEnforcedInFlightLimit(), nil
 }

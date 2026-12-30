@@ -45,6 +45,14 @@ type PolicyHierarchy struct {
 	// WorkloadPriorityClass, if any.
 	WorkloadPriorityClass *kueuealpha.WalltimePolicy
 
+	// Optional concrete target scopes populated by Resolver so targetSelector
+	// policies retain their matched per-object InFlightScopeKey. When omitted,
+	// ResolveEffectivePolicy falls back to policy.Spec.TargetRef.
+	LocalQueueScope            InFlightScopeKey
+	ClusterQueueScope          InFlightScopeKey
+	CohortScopes               []InFlightScopeKey
+	WorkloadPriorityClassScope InFlightScopeKey
+
 	// Conflicts records overlapping target matches detected across any tier.
 	Conflicts []PolicyConflict
 }
@@ -118,6 +126,12 @@ type EffectivePolicy struct {
 	// configured resource across all tiers, sorted deterministically by Resource.
 	MaxPerJob []EffectiveResourceTimeLimit
 
+	// InFlightPolicies holds all governing inFlightLimit bindings along
+	// LocalQueue -> ClusterQueue -> Cohort (child -> root) -> WorkloadPriorityClass
+	// in deterministic traversal order, preserving independent per-object scopes
+	// for targetSelector matches.
+	InFlightPolicies []ScopedInFlightPolicy
+
 	// Conflicts holds defensive copies of any target-level policy conflicts.
 	Conflicts []PolicyConflict
 
@@ -132,6 +146,17 @@ type EffectivePolicy struct {
 // HasConflicts reports whether any target-level policy conflict was recorded.
 func (e EffectivePolicy) HasConflicts() bool {
 	return len(e.Conflicts) > 0
+}
+
+// HasEnforcedInFlightLimit reports whether at least one governing Enforce-mode
+// WalltimePolicy in the resolved hierarchy configures spec.inFlightLimit.
+func (e EffectivePolicy) HasEnforcedInFlightLimit() bool {
+	for _, p := range e.InFlightPolicies {
+		if p.EffectiveEnforcementMode() == kueuealpha.EnforcementModeEnforce && len(p.Limits) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxPerJobLimit looks up the resolved per-job resource-time ceiling for resourceName.
@@ -179,6 +204,7 @@ func ResolveEffectivePolicy(h PolicyHierarchy) EffectivePolicy {
 
 	allLayer := composeLayer(entries, false)
 	enforceLayer := composeLayer(entries, true)
+	inFlightPolicies := collectScopedInFlightPolicies(h)
 
 	return EffectivePolicy{
 		HasPolicies:            true,
@@ -189,10 +215,35 @@ func ResolveEffectivePolicy(h PolicyHierarchy) EffectivePolicy {
 		WarningLeadTimeSeconds: allLayer.warningLeadTimeSeconds,
 		OverridePartitionMax:   allLayer.overridePartitionMax,
 		MaxPerJob:              allLayer.maxPerJob,
+		InFlightPolicies:       inFlightPolicies,
 		Conflicts:              conflicts,
 		composed:               true,
 		enforceLayer:           enforceLayer,
 	}
+}
+
+// collectScopedInFlightPolicies gathers all governing inFlightLimit bindings in
+// canonical hierarchy traversal order:
+// LocalQueue -> ClusterQueue -> Cohort (child -> root) -> WorkloadPriorityClass.
+func collectScopedInFlightPolicies(h PolicyHierarchy) []ScopedInFlightPolicy {
+	var out []ScopedInFlightPolicy
+	appendPolicy := func(p *kueuealpha.WalltimePolicy, scope InFlightScopeKey) {
+		if binding, ok := buildScopedInFlightPolicy(p, scope); ok {
+			out = append(out, binding)
+		}
+	}
+
+	appendPolicy(h.LocalQueue, h.LocalQueueScope)
+	appendPolicy(h.ClusterQueue, h.ClusterQueueScope)
+	for i, cohortPolicy := range h.Cohorts {
+		var scope InFlightScopeKey
+		if i < len(h.CohortScopes) {
+			scope = h.CohortScopes[i]
+		}
+		appendPolicy(cohortPolicy, scope)
+	}
+	appendPolicy(h.WorkloadPriorityClass, h.WorkloadPriorityClassScope)
+	return out
 }
 
 // collectOrderedEntries flattens the hierarchy in specificity order (most
