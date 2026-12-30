@@ -78,17 +78,8 @@ func makeTestCQ(name, cohort string, labels map[string]string) *kueue.ClusterQue
 	return cq
 }
 
-func makeTargetRefPolicy(
-	name string,
-	kind kueuealpha.PolicyTargetKind,
-	ns, targetName string,
-	mode kueuealpha.EnforcementMode,
-	limits ...kueuealpha.ResourceTimeLimit,
-) *kueuealpha.WalltimePolicy {
-	ref := &kueuealpha.PolicyTargetReference{
-		Kind: kind,
-		Name: targetName,
-	}
+func makeTargetRefPolicy(name string, kind kueuealpha.PolicyTargetKind, ns, targetName string, mode kueuealpha.EnforcementMode, limits ...kueuealpha.ResourceTimeLimit) *kueuealpha.WalltimePolicy {
+	ref := &kueuealpha.PolicyTargetReference{Kind: kind, Name: targetName}
 	if ns != "" {
 		ref.Namespace = ptr.To(ns)
 	}
@@ -97,152 +88,69 @@ func makeTargetRefPolicy(
 		Spec: kueuealpha.WalltimePolicySpec{
 			TargetRef:       ref,
 			EnforcementMode: ptr.To(mode),
-			Duration: &kueuealpha.DurationLimits{
-				DefaultSeconds: ptr.To[int32](3600),
-			},
-			InFlightLimit: limits,
+			Duration:        &kueuealpha.DurationLimits{DefaultSeconds: ptr.To[int32](3600)},
+			InFlightLimit:   limits,
 		},
 	}
 }
 
-func makeTargetSelectorPolicy(
-	name string,
-	kind kueuealpha.PolicyTargetKind,
-	matchLabels map[string]string,
-	mode kueuealpha.EnforcementMode,
-	limits ...kueuealpha.ResourceTimeLimit,
-) *kueuealpha.WalltimePolicy {
+func makeTargetSelectorPolicy(name string, kind kueuealpha.PolicyTargetKind, matchLabels map[string]string, mode kueuealpha.EnforcementMode, limits ...kueuealpha.ResourceTimeLimit) *kueuealpha.WalltimePolicy {
 	return &kueuealpha.WalltimePolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: kueuealpha.WalltimePolicySpec{
 			TargetSelector: &kueuealpha.PolicyTargetSelector{
-				Kind: kind,
-				LabelSelector: metav1.LabelSelector{
-					MatchLabels: matchLabels,
-				},
+				Kind:          kind,
+				LabelSelector: metav1.LabelSelector{MatchLabels: matchLabels},
 			},
 			EnforcementMode: ptr.To(mode),
-			Duration: &kueuealpha.DurationLimits{
-				DefaultSeconds: ptr.To[int32](3600),
-			},
-			InFlightLimit: limits,
+			Duration:        &kueuealpha.DurationLimits{DefaultSeconds: ptr.To[int32](3600)},
+			InFlightLimit:   limits,
 		},
 	}
 }
 
-func makeAdmittedWorkload(
-	name, ns, lq, cq string,
-	uid types.UID,
-	gpuQty string,
-	maxExecSec *int32,
-	admittedAt time.Time,
-	accumPastSec *int32,
-) *kueue.Workload {
+func makeCandidateWorkload(name, ns, lq, gpuQty string, maxExecSec, accumPastSec *int32) *kueue.Workload {
 	return &kueue.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			UID:       uid,
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("cand-" + ns + "-" + name)},
 		Spec: kueue.WorkloadSpec{
 			QueueName:                   lq,
 			MaximumExecutionTimeSeconds: maxExecSec,
-			PodSets: []kueue.PodSet{
-				{
-					Name:  "main",
-					Count: 1,
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name: "worker",
-									Resources: corev1.ResourceRequirements{
-										Requests: corev1.ResourceList{
-											testGPUResource: resource.MustParse(gpuQty),
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
+			PodSets: []kueue.PodSet{{
+				Name:  "main",
+				Count: 1,
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "worker",
+					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{testGPUResource: resource.MustParse(gpuQty)}},
+				}}}},
+			}},
 		},
-		Status: kueue.WorkloadStatus{
-			AccumulatedPastExexcutionTimeSeconds: accumPastSec,
-			Admission: &kueue.Admission{
-				ClusterQueue: kueue.ClusterQueueReference(cq),
-				PodSetAssignments: []kueue.PodSetAssignment{
-					{
-						Name:  "main",
-						Count: ptr.To[int32](1),
-						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
-							testGPUResource: "default",
-						},
-						ResourceUsage: corev1.ResourceList{
-							testGPUResource: resource.MustParse(gpuQty),
-						},
-					},
-				},
-			},
-			Conditions: []metav1.Condition{
-				{
-					Type:               kueue.WorkloadQuotaReserved,
-					Status:             metav1.ConditionTrue,
-					LastTransitionTime: metav1.NewTime(admittedAt),
-					Reason:             "QuotaReserved",
-				},
-				{
-					Type:               kueue.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					LastTransitionTime: metav1.NewTime(admittedAt),
-					Reason:             "Admitted",
-				},
-			},
-		},
+		Status: kueue.WorkloadStatus{AccumulatedPastExexcutionTimeSeconds: accumPastSec},
 	}
 }
 
-func makeCandidateWorkload(
-	name, ns, lq string,
-	gpuQty string,
-	maxExecSec *int32,
-	accumPastSec *int32,
-) *kueue.Workload {
-	return &kueue.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			UID:       types.UID("cand-" + ns + "-" + name),
-		},
-		Spec: kueue.WorkloadSpec{
-			QueueName:                   lq,
-			MaximumExecutionTimeSeconds: maxExecSec,
-			PodSets: []kueue.PodSet{
-				{
-					Name:  "main",
-					Count: 1,
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{
-									Name: "worker",
-									Resources: corev1.ResourceRequirements{
-										Requests: corev1.ResourceList{
-											testGPUResource: resource.MustParse(gpuQty),
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-		Status: kueue.WorkloadStatus{
-			AccumulatedPastExexcutionTimeSeconds: accumPastSec,
-		},
+func makeAdmittedWorkload(name, ns, lq, cq string, uid types.UID, gpuQty string, maxExecSec *int32, admittedAt time.Time, accumPastSec *int32) *kueue.Workload {
+	wl := makeCandidateWorkload(name, ns, lq, gpuQty, maxExecSec, accumPastSec)
+	wl.UID = uid
+	wl.Status.Admission = &kueue.Admission{
+		ClusterQueue: kueue.ClusterQueueReference(cq),
+		PodSetAssignments: []kueue.PodSetAssignment{{
+			Name:          "main",
+			Count:         ptr.To[int32](1),
+			Flavors:       map[corev1.ResourceName]kueue.ResourceFlavorReference{testGPUResource: "default"},
+			ResourceUsage: corev1.ResourceList{testGPUResource: resource.MustParse(gpuQty)},
+		}},
 	}
+	wl.Status.Conditions = []metav1.Condition{
+		{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(admittedAt), Reason: "QuotaReserved"},
+		{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(admittedAt), Reason: "Admitted"},
+	}
+	return wl
+}
+
+func makeQuotaReservedWorkload(name, ns, lq, cq string, uid types.UID, gpuQty string, maxExecSec *int32, reservedAt time.Time, accumPastSec *int32) *kueue.Workload {
+	wl := makeAdmittedWorkload(name, ns, lq, cq, uid, gpuQty, maxExecSec, reservedAt, accumPastSec)
+	wl.Status.Conditions = wl.Status.Conditions[:1]
+	return wl
 }
 
 func assertFloatNear(t *testing.T, label string, got, want float64) {
@@ -349,28 +257,6 @@ func TestCacheInFlightWorkloadLifecycle(t *testing.T) {
 	for _, scope := range []walltime.InFlightScopeKey{lqScope, cqScope, cohortScope, wpcScope} {
 		assertFloatNear(t, "after DeleteWorkload "+scope.String(), c.InFlightCommitted(scope, testGPUResource, t0), 0)
 	}
-}
-
-func makeQuotaReservedWorkload(
-	name, ns, lq, cq string,
-	uid types.UID,
-	gpuQty string,
-	maxExecSec *int32,
-	reservedAt time.Time,
-	accumPastSec *int32,
-) *kueue.Workload {
-	wl := makeAdmittedWorkload(name, ns, lq, cq, uid, gpuQty, maxExecSec, reservedAt, accumPastSec)
-	// Keep only QuotaReserved=True (no Admitted=True condition yet), matching a
-	// workload awaiting an AdmissionCheck such as ProvisioningRequest.
-	wl.Status.Conditions = []metav1.Condition{
-		{
-			Type:               kueue.WorkloadQuotaReserved,
-			Status:             metav1.ConditionTrue,
-			LastTransitionTime: metav1.NewTime(reservedAt),
-			Reason:             "QuotaReserved",
-		},
-	}
-	return wl
 }
 
 func TestCacheInFlightQuotaReservedPendingAdmissionCheck(t *testing.T) {
