@@ -36,6 +36,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 
 	_ "sigs.k8s.io/kueue/pkg/controller/jobs"
 
@@ -122,6 +123,7 @@ func TestProcessOptions(t *testing.T) {
 				}),
 				WithLabelKeysToCopy([]string{"toCopyKey"}),
 				WithClock(t, fakeClock),
+				WithWalltimeEvaluator(walltimeutil.NoopEvaluator{}),
 			},
 			wantOpts: Options{
 				ManageJobsWithoutQueueName: true,
@@ -132,8 +134,9 @@ func TestProcessOptions(t *testing.T) {
 						PodSelector: &metav1.LabelSelector{},
 					},
 				},
-				LabelKeysToCopy: []string{"toCopyKey"},
-				Clock:           fakeClock,
+				LabelKeysToCopy:   []string{"toCopyKey"},
+				Clock:             fakeClock,
+				WalltimeEvaluator: walltimeutil.NoopEvaluator{},
 			},
 		},
 		"a single option is passed": {

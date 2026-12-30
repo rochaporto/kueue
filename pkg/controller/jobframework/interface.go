@@ -31,7 +31,9 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 // GenericJob if the interface which needs to be implemented by all jobs
@@ -157,17 +159,26 @@ func QueueNameForObject(object client.Object) string {
 }
 
 func MaximumExecutionTimeSeconds(job GenericJob) *int32 {
-	strVal, found := job.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
-	if !found {
-		return nil
+	labels := job.Object().GetLabels()
+	if strVal, found := labels[constants.MaxExecTimeSecondsLabel]; found {
+		v, err := strconv.ParseInt(strVal, 10, 32)
+		if err != nil || v <= 0 {
+			return nil
+		}
+		return ptr.To(int32(v))
 	}
 
-	v, err := strconv.ParseInt(strVal, 10, 32)
-	if err != nil || v <= 0 {
-		return nil
+	if features.Enabled(features.WalltimePolicy) {
+		if walltimeVal, found := labels[constants.WalltimeLabel]; found {
+			v, err := walltimeutil.ParseDuration(walltimeVal)
+			if err != nil {
+				return nil
+			}
+			return ptr.To(v)
+		}
 	}
 
-	return ptr.To(int32(v))
+	return nil
 }
 
 func workloadPriorityClassName(job GenericJob) string {

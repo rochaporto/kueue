@@ -33,7 +33,9 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 type testGenericJob struct {
@@ -317,5 +319,62 @@ func TestValidateOnUpdate(t *testing.T) {
 				t.Errorf("validate create warn mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestBaseWebhookWalltimeIntegration(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+
+	wantWarn := "no walltime specified; applied default 4h (14400s) from policy p1."
+	eval := &fakeWalltimeEvaluator{
+		fn: func(_ context.Context, input walltimeutil.WorkloadInput) (walltimeutil.EvaluationResult, error) {
+			if input.RequestedWalltimeSeconds == nil {
+				return walltimeutil.EvaluationResult{
+					DefaultedWalltimeSeconds: ptr.To[int32](14400),
+					EffectiveWalltimeSeconds: ptr.To[int32](14400),
+					Warnings:                 []string{wantWarn},
+					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+					DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
+				}, nil
+			}
+			return walltimeutil.EvaluationResult{
+				EffectiveWalltimeSeconds: input.RequestedWalltimeSeconds,
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+			}, nil
+		},
+	}
+
+	w := &jobframework.BaseWebhook{
+		FromObject: func(o runtime.Object) jobframework.GenericJob {
+			return newWalltimeFakeJob(o.(*batchv1.Job))
+		},
+		WalltimeEvaluator: eval,
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "job",
+			Namespace: "default",
+			Labels:    map[string]string{constants.QueueLabel: "queue"},
+		},
+	}
+
+	if err := w.Default(context.Background(), job); err != nil {
+		t.Fatalf("Default() unexpected error: %v", err)
+	}
+	if !ptr.Deref(job.Spec.Suspend, false) {
+		t.Errorf("expected job.Spec.Suspend=true after Default()")
+	}
+	if got := job.Labels[constants.MaxExecTimeSecondsLabel]; got != "14400" {
+		t.Errorf("max-exec-time-seconds = %q; want 14400", got)
+	}
+
+	gotWarn, gotErr := w.ValidateCreate(context.Background(), job)
+	if gotErr != nil {
+		t.Fatalf("ValidateCreate() unexpected error: %v", gotErr)
+	}
+	if diff := cmp.Diff(admission.Warnings{wantWarn}, gotWarn); diff != "" {
+		t.Errorf("ValidateCreate() warnings mismatch (-want +got):\n%s", diff)
 	}
 }
