@@ -29,6 +29,7 @@ type WalltimePolicySpecApplyConfiguration struct {
 	TargetSelector  *PolicyTargetSelectorApplyConfiguration  `json:"targetSelector,omitempty"`
 	Duration        *DurationLimitsApplyConfiguration        `json:"duration,omitempty"`
 	MaxPerJob       []ResourceTimeLimitApplyConfiguration    `json:"maxPerJob,omitempty"`
+	InFlightLimit   []ResourceTimeLimitApplyConfiguration    `json:"inFlightLimit,omitempty"`
 }
 
 // WalltimePolicySpecApplyConfiguration constructs a declarative configuration of the WalltimePolicySpec type for use with
@@ -78,6 +79,19 @@ func (b *WalltimePolicySpecApplyConfiguration) WithMaxPerJob(values ...*Resource
 			panic("nil value passed to WithMaxPerJob")
 		}
 		b.MaxPerJob = append(b.MaxPerJob, *values[i])
+	}
+	return b
+}
+
+// WithInFlightLimit adds the given value to the InFlightLimit field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the InFlightLimit field.
+func (b *WalltimePolicySpecApplyConfiguration) WithInFlightLimit(values ...*ResourceTimeLimitApplyConfiguration) *WalltimePolicySpecApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithInFlightLimit")
+		}
+		b.InFlightLimit = append(b.InFlightLimit, *values[i])
 	}
 	return b
 }

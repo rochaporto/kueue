@@ -125,6 +125,35 @@ spec:
                 - Audit
                 - Enforce
                 type: string
+              inFlightLimit:
+                description: |-
+                  inFlightLimit caps the sum of (requested_TRES * remaining_walltime) across all
+                  currently Admitted workloads in each matched target scope (Slurm GrpTRESRunMins).
+                  Evaluated in Kueue's core admission loop before QuotaReserved; non-preempting in v1.
+                  The WalltimePolicy validating webhook requires duration.defaultSeconds when set.
+                items:
+                  description: ResourceTimeLimit pairs a resource name with a resource-time
+                    ceiling in resource-seconds.
+                  properties:
+                    limitSeconds:
+                      description: limitSeconds is the resource-time ceiling in resource-seconds
+                        (e.g., 1382400 for 384 GPU-hours).
+                      format: int64
+                      minimum: 1
+                      type: integer
+                    name:
+                      description: name is the Kubernetes resource name (e.g., nvidia.com/gpu,
+                        cpu).
+                      type: string
+                  required:
+                  - limitSeconds
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               maxPerJob:
                 description: |-
                   maxPerJob caps the product of requested resource quantity and requested walltime for a single

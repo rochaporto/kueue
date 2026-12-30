@@ -545,6 +545,11 @@ const (
 	// WorkloadMaximumExecutionTimeExceeded indicates that the workload exceeded its
 	// maximum execution time.
 	WorkloadMaximumExecutionTimeExceeded = "MaximumExecutionTimeExceeded"
+
+	// WorkloadReasonInFlightWalltimeLimitExceeded indicates that the workload cannot
+	// reserve quota because admitting it would exceed an applicable WalltimePolicy's
+	// inFlightLimit.
+	WorkloadReasonInFlightWalltimeLimitExceeded = "InFlightWalltimeLimitExceeded"
 )
 
 const (

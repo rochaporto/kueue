@@ -125,3 +125,10 @@ func TestWorkloadStatusExpiresAtJSONRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkloadWalltimeConditionReasons(t *testing.T) {
+	if WorkloadReasonInFlightWalltimeLimitExceeded != "InFlightWalltimeLimitExceeded" {
+		t.Errorf("WorkloadReasonInFlightWalltimeLimitExceeded = %q, want %q",
+			WorkloadReasonInFlightWalltimeLimitExceeded, "InFlightWalltimeLimitExceeded")
+	}
+}

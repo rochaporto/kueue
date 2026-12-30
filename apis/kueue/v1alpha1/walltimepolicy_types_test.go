@@ -19,6 +19,9 @@ package v1alpha1
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 )
 
 func TestWalltimePolicySchemeRegistration(t *testing.T) {
@@ -107,6 +111,10 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 				{Name: corev1.ResourceName("nvidia.com/gpu"), LimitSeconds: 1382400},
 				{Name: corev1.ResourceCPU, LimitSeconds: 8640000},
 			},
+			InFlightLimit: []ResourceTimeLimit{
+				{Name: corev1.ResourceName("nvidia.com/gpu"), LimitSeconds: 7372800},
+				{Name: corev1.ResourceCPU, LimitSeconds: 17280000},
+			},
 		},
 		Status: WalltimePolicyStatus{
 			Conditions: []metav1.Condition{
@@ -143,6 +151,8 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 	*copied.Spec.Duration.WarningLeadTimeSeconds = 4
 	*copied.Spec.Duration.OverridePartitionMax = PartitionMaxOverrideNever
 	copied.Spec.MaxPerJob[0].LimitSeconds = 99
+	copied.Spec.InFlightLimit[0].Name = corev1.ResourceMemory
+	copied.Spec.InFlightLimit[0].LimitSeconds = 42
 	copied.Status.Conditions[0].Reason = WalltimePolicyReasonNoConflict
 	*copied.Status.MatchedTargets = 0
 	copied.Status.ConflictingTargets[0] = "mutated/target"
@@ -176,6 +186,12 @@ func TestWalltimePolicyDeepCopyObject(t *testing.T) {
 	}
 	if got := orig.Spec.MaxPerJob[0].LimitSeconds; got != 1382400 {
 		t.Errorf("orig.Spec.MaxPerJob[0].LimitSeconds mutated: got %d, want 1382400", got)
+	}
+	if got := orig.Spec.InFlightLimit[0].Name; got != corev1.ResourceName("nvidia.com/gpu") {
+		t.Errorf("orig.Spec.InFlightLimit[0].Name mutated: got %q, want %q", got, "nvidia.com/gpu")
+	}
+	if got := orig.Spec.InFlightLimit[0].LimitSeconds; got != 7372800 {
+		t.Errorf("orig.Spec.InFlightLimit[0].LimitSeconds mutated: got %d, want 7372800", got)
 	}
 	if got := orig.Status.Conditions[0].Reason; got != WalltimePolicyReasonOverlappingTarget {
 		t.Errorf("orig.Status.Conditions[0].Reason mutated: got %q, want %q", got, WalltimePolicyReasonOverlappingTarget)
@@ -298,6 +314,44 @@ func TestWalltimePolicyJSONRoundTrip(t *testing.T) {
 				},
 			},
 		},
+		"targetSelector with inFlightLimit": {
+			raw: `{
+				"metadata": {"name": "standard-tenant-inflight"},
+				"spec": {
+					"enforcementMode": "Enforce",
+					"targetSelector": {
+						"kind": "LocalQueue",
+						"labelSelector": {"matchLabels": {"tier": "standard"}}
+					},
+					"duration": {
+						"defaultSeconds": 14400,
+						"maxSeconds": 172800
+					},
+					"inFlightLimit": [
+						{"name": "nvidia.com/gpu", "limitSeconds": 7372800}
+					]
+				}
+			}`,
+			want: WalltimePolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "standard-tenant-inflight"},
+				Spec: WalltimePolicySpec{
+					EnforcementMode: ptr.To(EnforcementModeEnforce),
+					TargetSelector: &PolicyTargetSelector{
+						Kind: PolicyTargetKindLocalQueue,
+						LabelSelector: metav1.LabelSelector{
+							MatchLabels: map[string]string{"tier": "standard"},
+						},
+					},
+					Duration: &DurationLimits{
+						DefaultSeconds: ptr.To[int32](14400),
+						MaxSeconds:     ptr.To[int32](172800),
+					},
+					InFlightLimit: []ResourceTimeLimit{
+						{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+					},
+				},
+			},
+		},
 	}
 
 	for name, tc := range cases {
@@ -360,5 +414,171 @@ func TestWalltimePolicyEnumsAndConditions(t *testing.T) {
 	}
 	if WalltimePolicyReasonNoConflict != "NoConflict" {
 		t.Errorf("WalltimePolicyReasonNoConflict = %q, want %q", WalltimePolicyReasonNoConflict, "NoConflict")
+	}
+}
+
+func TestWalltimePolicyInFlightLimitYAMLRoundTripAndOmitEmpty(t *testing.T) {
+	t.Run("YAML round-trip preserves inFlightLimit", func(t *testing.T) {
+		rawYAML := `apiVersion: kueue.x-k8s.io/v1alpha1
+kind: WalltimePolicy
+metadata:
+  name: standard-tenant-queues
+spec:
+  enforcementMode: Enforce
+  targetSelector:
+    kind: LocalQueue
+    labelSelector:
+      matchLabels:
+        tier: standard
+  duration:
+    defaultSeconds: 14400
+    maxSeconds: 172800
+  inFlightLimit:
+    - name: nvidia.com/gpu
+      limitSeconds: 7372800
+`
+		var decoded WalltimePolicy
+		if err := yaml.UnmarshalStrict([]byte(rawYAML), &decoded); err != nil {
+			t.Fatalf("yaml.UnmarshalStrict failed: %v", err)
+		}
+
+		wantLimits := []ResourceTimeLimit{
+			{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+		}
+		if diff := cmp.Diff(wantLimits, decoded.Spec.InFlightLimit); diff != "" {
+			t.Fatalf("decoded InFlightLimit mismatch (-want +got):\n%s", diff)
+		}
+
+		marshaledYAML, err := yaml.Marshal(&decoded)
+		if err != nil {
+			t.Fatalf("yaml.Marshal failed: %v", err)
+		}
+		var roundTripped WalltimePolicy
+		if err := yaml.UnmarshalStrict(marshaledYAML, &roundTripped); err != nil {
+			t.Fatalf("round-trip yaml.UnmarshalStrict failed: %v", err)
+		}
+		if diff := cmp.Diff(decoded, roundTripped); diff != "" {
+			t.Fatalf("YAML round-trip mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("KEP 1A policy without inFlightLimit omits inFlightLimit on marshal", func(t *testing.T) {
+		policy := WalltimePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "kep1a-only"},
+			Spec: WalltimePolicySpec{
+				EnforcementMode: ptr.To(EnforcementModeEnforce),
+				TargetRef: &PolicyTargetReference{
+					Kind: PolicyTargetKindClusterQueue,
+					Name: "cq-a",
+				},
+				Duration: &DurationLimits{
+					DefaultSeconds: ptr.To[int32](3600),
+				},
+			},
+		}
+
+		jsonBytes, err := json.Marshal(&policy)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		if strings.Contains(string(jsonBytes), "inFlightLimit") {
+			t.Errorf("JSON output unexpectedly contains inFlightLimit: %s", string(jsonBytes))
+		}
+
+		yamlBytes, err := yaml.Marshal(&policy)
+		if err != nil {
+			t.Fatalf("yaml.Marshal failed: %v", err)
+		}
+		if strings.Contains(string(yamlBytes), "inFlightLimit") {
+			t.Errorf("YAML output unexpectedly contains inFlightLimit:\n%s", string(yamlBytes))
+		}
+	})
+}
+
+func TestWalltimePolicyCRDInFlightLimitSchema(t *testing.T) {
+	crdPath := filepath.Join("..", "..", "..", "config", "components", "crd", "bases", "kueue.x-k8s.io_walltimepolicies.yaml")
+	raw, err := os.ReadFile(crdPath)
+	if err != nil {
+		t.Fatalf("failed to read generated CRD %s: %v", crdPath, err)
+	}
+
+	var crd struct {
+		Spec struct {
+			Versions []struct {
+				Name   string `json:"name"`
+				Schema struct {
+					OpenAPIV3Schema struct {
+						Properties map[string]struct {
+							Properties map[string]struct {
+								Type                   string   `json:"type"`
+								MaxItems               *int64   `json:"maxItems"`
+								XKubernetesListType    string   `json:"x-kubernetes-list-type"`
+								XKubernetesListMapKeys []string `json:"x-kubernetes-list-map-keys"`
+								Items                  struct {
+									Type       string   `json:"type"`
+									Required   []string `json:"required"`
+									Properties map[string]struct {
+										Type    string `json:"type"`
+										Format  string `json:"format"`
+										Minimum *int64 `json:"minimum"`
+									} `json:"properties"`
+								} `json:"items"`
+							} `json:"properties"`
+						} `json:"properties"`
+					} `json:"openAPIV3Schema"`
+				} `json:"schema"`
+			} `json:"versions"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatalf("failed to unmarshal CRD YAML: %v", err)
+	}
+	if len(crd.Spec.Versions) == 0 {
+		t.Fatal("CRD has no versions")
+	}
+
+	var foundVersion bool
+	for _, v := range crd.Spec.Versions {
+		if v.Name != GroupVersion.Version {
+			continue
+		}
+		foundVersion = true
+		specProps, ok := v.Schema.OpenAPIV3Schema.Properties["spec"]
+		if !ok {
+			t.Fatalf("CRD version %s missing spec schema", v.Name)
+		}
+		prop, ok := specProps.Properties["inFlightLimit"]
+		if !ok {
+			t.Fatalf("CRD version %s missing spec.inFlightLimit schema", v.Name)
+		}
+		if prop.Type != "array" {
+			t.Errorf("inFlightLimit.type = %q, want %q", prop.Type, "array")
+		}
+		if prop.MaxItems == nil || *prop.MaxItems != 64 {
+			t.Errorf("inFlightLimit.maxItems = %v, want 64", prop.MaxItems)
+		}
+		if prop.XKubernetesListType != "map" {
+			t.Errorf("inFlightLimit.x-kubernetes-list-type = %q, want %q", prop.XKubernetesListType, "map")
+		}
+		if diff := cmp.Diff([]string{"name"}, prop.XKubernetesListMapKeys); diff != "" {
+			t.Errorf("inFlightLimit.x-kubernetes-list-map-keys mismatch (-want +got):\n%s", diff)
+		}
+		if prop.Items.Type != "object" {
+			t.Errorf("inFlightLimit.items.type = %q, want %q", prop.Items.Type, "object")
+		}
+		if diff := cmp.Diff([]string{"limitSeconds", "name"}, prop.Items.Required); diff != "" {
+			t.Errorf("inFlightLimit.items.required mismatch (-want +got):\n%s", diff)
+		}
+		nameProp, ok := prop.Items.Properties["name"]
+		if !ok || nameProp.Type != "string" {
+			t.Errorf("inFlightLimit.items.properties.name = %+v, want type string", nameProp)
+		}
+		limitProp, ok := prop.Items.Properties["limitSeconds"]
+		if !ok || limitProp.Type != "integer" || limitProp.Format != "int64" || limitProp.Minimum == nil || *limitProp.Minimum != 1 {
+			t.Errorf("inFlightLimit.items.properties.limitSeconds = %+v, want integer/int64 minimum 1", limitProp)
+		}
+	}
+	if !foundVersion {
+		t.Fatalf("CRD missing version %s", GroupVersion.Version)
 	}
 }

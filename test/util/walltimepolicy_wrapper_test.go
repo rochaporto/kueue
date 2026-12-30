@@ -51,6 +51,8 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 			OverridePartitionMax(kueuealpha.PartitionMaxOverrideAllow).
 			MaxPerJob("nvidia.com/gpu", 2764800).
 			MaxPerJob(corev1.ResourceCPU, 86400).
+			InFlightLimit("nvidia.com/gpu", 7372800).
+			InFlightLimit(corev1.ResourceCPU, 17280000).
 			MatchedTargets(1).
 			ConflictingTargets("WorkloadPriorityClass/high-priority").
 			Condition(metav1.Condition{
@@ -85,6 +87,13 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 		if len(got.Spec.MaxPerJob) != 2 {
 			t.Fatalf("len(MaxPerJob) = %d, want 2", len(got.Spec.MaxPerJob))
 		}
+		wantInFlight := []kueuealpha.ResourceTimeLimit{
+			{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+			{Name: corev1.ResourceCPU, LimitSeconds: 17280000},
+		}
+		if diff := cmp.Diff(wantInFlight, got.Spec.InFlightLimit); diff != "" {
+			t.Errorf("InFlightLimit mismatch (-want +got):\n%s", diff)
+		}
 		if got.Status.MatchedTargets == nil || *got.Status.MatchedTargets != 1 {
 			t.Errorf("MatchedTargets = %v, want 1", got.Status.MatchedTargets)
 		}
@@ -106,7 +115,8 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 		cloned := orig.Clone().
 			EnforcementMode(kueuealpha.EnforcementModeEnforce).
 			DefaultSeconds(1800).
-			MaxPerJobLimits(kueuealpha.ResourceTimeLimit{Name: "nvidia.com/gpu", LimitSeconds: 36000})
+			MaxPerJobLimits(kueuealpha.ResourceTimeLimit{Name: "nvidia.com/gpu", LimitSeconds: 36000}).
+			InFlightLimit("nvidia.com/gpu", 7372800)
 
 		if *orig.Obj().Spec.EnforcementMode != kueuealpha.EnforcementModeAudit {
 			t.Errorf("orig EnforcementMode mutated to %q, want Audit", *orig.Obj().Spec.EnforcementMode)
@@ -116,6 +126,12 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 		}
 		if len(orig.Obj().Spec.MaxPerJob) != 0 {
 			t.Errorf("orig MaxPerJob mutated to %+v, want empty", orig.Obj().Spec.MaxPerJob)
+		}
+		if len(orig.Obj().Spec.InFlightLimit) != 0 {
+			t.Errorf("orig InFlightLimit mutated to %+v, want empty", orig.Obj().Spec.InFlightLimit)
+		}
+		if diff := cmp.Diff([]kueuealpha.ResourceTimeLimit{{Name: "nvidia.com/gpu", LimitSeconds: 7372800}}, cloned.Obj().Spec.InFlightLimit); diff != "" {
+			t.Errorf("cloned InFlightLimit mismatch (-want +got):\n%s", diff)
 		}
 		if errs := webhooks.ValidateWalltimePolicy(orig.Obj()); len(errs) != 0 {
 			t.Errorf("ValidateWalltimePolicy(orig) unexpected errors: %v", errs)
@@ -141,6 +157,33 @@ func TestMakeWalltimePolicyBuilder(t *testing.T) {
 		}
 		if errs := webhooks.ValidateWalltimePolicy(wp); len(errs) != 0 {
 			t.Errorf("ValidateWalltimePolicy(selector) unexpected errors: %v", errs)
+		}
+	})
+
+	t.Run("InFlightLimits replaces defensively and clears on empty call", func(t *testing.T) {
+		input := []kueuealpha.ResourceTimeLimit{
+			{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+		}
+		wrapper := MakeWalltimePolicy("inflight-limits").
+			TargetRef(kueuealpha.PolicyTargetKindClusterQueue, "cq-a").
+			DefaultSeconds(14400).
+			InFlightLimit(corev1.ResourceCPU, 3600).
+			InFlightLimits(input...)
+
+		input[0].LimitSeconds = 1
+
+		got := wrapper.Obj().Spec.InFlightLimit
+		want := []kueuealpha.ResourceTimeLimit{
+			{Name: "nvidia.com/gpu", LimitSeconds: 7372800},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("InFlightLimits mismatch (-want +got):\n%s", diff)
+		}
+
+		// Calling InFlightLimits with no arguments clears the slice to nil.
+		wrapper.InFlightLimits()
+		if wrapper.Obj().Spec.InFlightLimit != nil {
+			t.Errorf("InFlightLimit after empty InFlightLimits() = %+v, want nil", wrapper.Obj().Spec.InFlightLimit)
 		}
 	})
 }
