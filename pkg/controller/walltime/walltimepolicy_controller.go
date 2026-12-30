@@ -71,6 +71,8 @@ type options struct {
 	clock          clock.Clock
 	log            logr.Logger
 	controllerName string
+	cache          InFlightPolicyCache
+	qManager       InFlightQueueManager
 }
 
 // Option configures WalltimePolicyReconciler.
@@ -110,6 +112,8 @@ type WalltimePolicyReconciler struct {
 	clock          clock.Clock
 	log            logr.Logger
 	controllerName string
+	cache          InFlightPolicyCache
+	qManager       InFlightQueueManager
 }
 
 var _ reconcile.Reconciler = (*WalltimePolicyReconciler)(nil)
@@ -132,6 +136,8 @@ func NewReconciler(client client.Client, record record.EventRecorder, opts ...Op
 		clock:          cfg.clock,
 		log:            cfg.log,
 		controllerName: cfg.controllerName,
+		cache:          cfg.cache,
+		qManager:       cfg.qManager,
 	}
 }
 
@@ -154,7 +160,7 @@ func (r *WalltimePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(r.controllerName).
-		For(&kueuealpha.WalltimePolicy{}, builder.WithPredicates(walltimePolicySpecPredicate())).
+		For(&kueuealpha.WalltimePolicy{}, builder.WithPredicates(r.walltimePolicyPredicate())).
 		Watches(&kueuealpha.WalltimePolicy{}, &siblingPolicyHandler{
 			client: c,
 			log:    r.log,
@@ -175,9 +181,11 @@ func (r *WalltimePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			kind:   kueuealpha.PolicyTargetKindLocalQueue,
 		}).
 		Watches(&kueuebeta.WorkloadPriorityClass{}, &targetEventHandler{
-			client: c,
-			log:    r.log,
-			kind:   kueuealpha.PolicyTargetKindWorkloadPriorityClass,
+			client:   c,
+			log:      r.log,
+			kind:     kueuealpha.PolicyTargetKindWorkloadPriorityClass,
+			cache:    r.cache,
+			qManager: r.qManager,
 		}).
 		Complete(r)
 }
@@ -585,30 +593,7 @@ func (r *WalltimePolicyReconciler) patchStatusIfChanged(ctx context.Context, pol
 // walltimePolicySpecPredicate filters primary WalltimePolicy watch events so status-only
 // updates never re-trigger reconciliation loops.
 func walltimePolicySpecPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(_ event.CreateEvent) bool {
-			return features.Enabled(features.WalltimePolicy)
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if !features.Enabled(features.WalltimePolicy) {
-				return false
-			}
-			oldWP, okOld := e.ObjectOld.(*kueuealpha.WalltimePolicy)
-			newWP, okNew := e.ObjectNew.(*kueuealpha.WalltimePolicy)
-			if !okOld || !okNew {
-				return false
-			}
-			return !equality.Semantic.DeepEqual(oldWP.Spec, newWP.Spec) ||
-				oldWP.DeletionTimestamp.IsZero() != newWP.DeletionTimestamp.IsZero()
-		},
-		DeleteFunc: func(_ event.DeleteEvent) bool {
-			// Sibling re-reconciliation on delete is handled by siblingPolicyHandler.
-			return false
-		},
-		GenericFunc: func(_ event.GenericEvent) bool {
-			return features.Enabled(features.WalltimePolicy)
-		},
-	}
+	return (&WalltimePolicyReconciler{}).walltimePolicyPredicate()
 }
 
 // siblingPolicyHandler re-enqueues sibling WalltimePolicies targeting the same Kueue API kind
@@ -693,9 +678,11 @@ func (h *siblingPolicyHandler) enqueueSiblings(
 // or WorkloadPriorityClass) and enqueues all WalltimePolicies affected by target creation,
 // deletion, or label updates.
 type targetEventHandler struct {
-	client client.Client
-	log    logr.Logger
-	kind   kueuealpha.PolicyTargetKind
+	client   client.Client
+	log      logr.Logger
+	kind     kueuealpha.PolicyTargetKind
+	cache    InFlightPolicyCache
+	qManager InFlightQueueManager
 }
 
 var _ handler.EventHandler = (*targetEventHandler)(nil)
@@ -704,6 +691,7 @@ func (h *targetEventHandler) Create(ctx context.Context, e event.CreateEvent, q 
 	if !features.Enabled(features.WalltimePolicy) || e.Object == nil {
 		return
 	}
+	h.syncWorkloadPriorityClassCreate(e.Object)
 	h.enqueueMatchingPolicies(ctx, e.Object, nil, q)
 }
 
@@ -714,6 +702,7 @@ func (h *targetEventHandler) Update(ctx context.Context, e event.UpdateEvent, q 
 	if maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
 		return
 	}
+	h.syncWorkloadPriorityClassUpdate(ctx, e.ObjectOld, e.ObjectNew)
 	h.enqueueMatchingPolicies(ctx, e.ObjectOld, e.ObjectNew, q)
 }
 
@@ -721,6 +710,7 @@ func (h *targetEventHandler) Delete(ctx context.Context, e event.DeleteEvent, q 
 	if !features.Enabled(features.WalltimePolicy) || e.Object == nil {
 		return
 	}
+	h.syncWorkloadPriorityClassDelete(ctx, e.Object)
 	h.enqueueMatchingPolicies(ctx, e.Object, nil, q)
 }
 
