@@ -271,6 +271,14 @@ the maximum possible share value.`,
 			Help:      "The total number of walltime policy decisions tracking Audit and Enforce defaults, rejections, and PolicyConflict events, per 'policy', 'mode', 'action', and 'reason'",
 		}, []string{"policy", "mode", "action", "reason"},
 	)
+
+	WalltimeInFlightCommittedResourceSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "walltime_inflight_committed_resource_seconds",
+			Help:      "The live in-flight committed resource-seconds for a governed walltime policy scope, per 'scope_kind', 'scope_name', and 'resource'",
+		}, []string{"scope_kind", "scope_name", "resource"},
+	)
 )
 
 func generateExponentialBuckets(count int) []float64 {
@@ -439,6 +447,28 @@ func ClearWalltimePolicyMetrics(policyName string) {
 	})
 }
 
+// ReportWalltimeInFlightCommittedResourceSeconds sets the live in-flight committed
+// resource-seconds for a governed scope and resource. For LocalQueue scopes,
+// scopeName uses "<namespace>/<name>"; for cluster-scoped kinds it uses "<name>".
+func ReportWalltimeInFlightCommittedResourceSeconds(scopeKind, scopeName, resource string, committedSeconds float64) {
+	WalltimeInFlightCommittedResourceSeconds.WithLabelValues(scopeKind, scopeName, resource).Set(committedSeconds)
+}
+
+// ClearWalltimeInFlightCommittedScope deletes all in-flight committed resource-seconds
+// series matching the given scope kind and scope name.
+func ClearWalltimeInFlightCommittedScope(scopeKind, scopeName string) {
+	WalltimeInFlightCommittedResourceSeconds.DeletePartialMatch(prometheus.Labels{
+		"scope_kind": scopeKind,
+		"scope_name": scopeName,
+	})
+}
+
+// ClearWalltimeInFlightCommittedResource deletes the in-flight committed resource-seconds
+// series for a specific scope kind, scope name, and resource.
+func ClearWalltimeInFlightCommittedResource(scopeKind, scopeName, resource string) {
+	WalltimeInFlightCommittedResourceSeconds.DeleteLabelValues(scopeKind, scopeName, resource)
+}
+
 func Register() {
 	metrics.Registry.MustRegister(
 		AdmissionAttemptsTotal,
@@ -463,5 +493,6 @@ func Register() {
 		ClusterQueueWeightedShare,
 		WorkloadWalltimeRemainingSeconds,
 		WalltimePolicyDecisionsTotal,
+		WalltimeInFlightCommittedResourceSeconds,
 	)
 }
