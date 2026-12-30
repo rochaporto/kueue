@@ -68,6 +68,10 @@ func resetWalltimeDecisionMetrics(t *testing.T) {
 	t.Cleanup(metrics.WalltimePolicyDecisionsTotal.Reset)
 }
 
+func makeQueueWorkload() *testingutil.WorkloadWrapper {
+	return testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).Queue("h100-queue")
+}
+
 func TestWorkloadWebhookWalltimeDisabledAndUnconfigured(t *testing.T) {
 	t.Run("feature gate disabled preserves 100% baseline behavior", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.WalltimePolicy, false)
@@ -79,10 +83,7 @@ func TestWorkloadWebhookWalltimeDisabledAndUnconfigured(t *testing.T) {
 				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome:          walltimeutil.DecisionOutcomeDeny,
 				Violations: []walltimeutil.Violation{{
-					PolicyName: "strict-policy",
-					Field:      "duration",
-					Reason:     "MaxWall",
-					Message:    "exceeded",
+					PolicyName: "strict-policy", Field: "duration", Reason: "MaxWall", Message: "exceeded",
 				}},
 			},
 		}
@@ -151,21 +152,11 @@ func TestWorkloadWebhookWalltimeDisabledAndUnconfigured(t *testing.T) {
 		if diff := cmp.Diff(orig, wl); diff != "" {
 			t.Errorf("Default() mutated Workload without evaluator (-want +got):\n%s", diff)
 		}
-
-		warnings, err := wh.ValidateCreate(context.Background(), wl)
-		if err != nil {
-			t.Fatalf("ValidateCreate() unexpected error without evaluator: %v", err)
+		if warnings, err := wh.ValidateCreate(context.Background(), wl); err != nil || len(warnings) != 0 {
+			t.Fatalf("ValidateCreate() = (%v, %v); want (nil, nil)", warnings, err)
 		}
-		if len(warnings) != 0 {
-			t.Errorf("ValidateCreate() warnings = %v; want empty", warnings)
-		}
-
-		warnings, err = wh.ValidateUpdate(context.Background(), orig, wl)
-		if err != nil {
-			t.Fatalf("ValidateUpdate() unexpected error without evaluator: %v", err)
-		}
-		if len(warnings) != 0 {
-			t.Errorf("ValidateUpdate() warnings = %v; want empty", warnings)
+		if warnings, err := wh.ValidateUpdate(context.Background(), orig, wl); err != nil || len(warnings) != 0 {
+			t.Fatalf("ValidateUpdate() = (%v, %v); want (nil, nil)", warnings, err)
 		}
 	})
 }
@@ -181,156 +172,111 @@ func TestWorkloadWebhookDefaultWalltime(t *testing.T) {
 		wantEvalCalled      bool
 	}{
 		"translates 10h label with NoopEvaluator": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Label(controllerconsts.WalltimeLabel, "10h").
-				Obj(),
+			workload:           makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "10h").Obj(),
 			evaluator:          walltimeutil.NoopEvaluator{},
 			wantMaxExecSeconds: ptr.To[int32](36000),
 		},
 		"translates 3d label in Enforce mode": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Label(controllerconsts.WalltimeLabel, "3d").
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					EffectiveWalltimeSeconds: ptr.To[int32](259200),
-					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
-				},
-			},
+			workload: makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "3d").Obj(),
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				EffectiveWalltimeSeconds: ptr.To[int32](259200),
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+			}},
 			wantMaxExecSeconds:  ptr.To[int32](259200),
 			wantRequestedToEval: ptr.To[int32](259200),
 			wantEvalCalled:      true,
 		},
 		"translates 1h30m label in Enforce mode": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Label(controllerconsts.WalltimeLabel, "1h30m").
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					EffectiveWalltimeSeconds: ptr.To[int32](5400),
-					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
-				},
-			},
+			workload: makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "1h30m").Obj(),
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				EffectiveWalltimeSeconds: ptr.To[int32](5400),
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+			}},
 			wantMaxExecSeconds:  ptr.To[int32](5400),
 			wantRequestedToEval: ptr.To[int32](5400),
 			wantEvalCalled:      true,
 		},
 		"translates max-exec-time-seconds label when spec is unset": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Label(controllerconsts.MaxExecTimeSecondsLabel, "7200").
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					EffectiveWalltimeSeconds: ptr.To[int32](7200),
-					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
-				},
-			},
+			workload: makeQueueWorkload().Label(controllerconsts.MaxExecTimeSecondsLabel, "7200").Obj(),
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				EffectiveWalltimeSeconds: ptr.To[int32](7200),
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+			}},
 			wantMaxExecSeconds:  ptr.To[int32](7200),
 			wantRequestedToEval: ptr.To[int32](7200),
 			wantEvalCalled:      true,
 		},
 		"injects DefaultTime in Enforce mode when omitted and preserves terminationGracePeriodSeconds": {
 			workload: makeWorkloadWithGrace(testWorkloadName, testWorkloadNamespace, ptr.To[int64](600)),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					DefaultedWalltimeSeconds: ptr.To[int32](14400),
-					EffectiveWalltimeSeconds: ptr.To[int32](14400),
-					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
-					Warnings:                 []string{"applied default 4h"},
-				},
-			},
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				DefaultedWalltimeSeconds: ptr.To[int32](14400),
+				EffectiveWalltimeSeconds: ptr.To[int32](14400),
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
+				Warnings:                 []string{"applied default 4h"},
+			}},
 			wantMaxExecSeconds: ptr.To[int32](14400),
 			wantGraceSeconds:   ptr.To[int64](600),
 			wantEvalCalled:     true,
 		},
 		"Audit mode never injects DefaultTime and never mutates terminationGracePeriodSeconds": {
 			workload: makeWorkloadWithGrace(testWorkloadName, testWorkloadNamespace, ptr.To[int64](600)),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					DefaultedWalltimeSeconds: ptr.To[int32](14400),
-					EnforcementMode:          walltimeutil.EnforcementModeAudit,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeAudit,
-					Warnings:                 []string{"[Audit] would apply default 4h"},
-					AuditFindings: []walltimeutil.AuditFinding{{
-						PolicyName: "standard-tenant-queues",
-						Action:     "default",
-						Reason:     "DefaultTime",
-						Message:    "would apply default 4h",
-					}},
-				},
-			},
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				DefaultedWalltimeSeconds: ptr.To[int32](14400),
+				EnforcementMode:          walltimeutil.EnforcementModeAudit,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeAudit,
+				Warnings:                 []string{"[Audit] would apply default 4h"},
+				AuditFindings: []walltimeutil.AuditFinding{{
+					PolicyName: "standard-tenant-queues", Action: "default", Reason: "DefaultTime", Message: "would apply default 4h",
+				}},
+			}},
 			wantMaxExecSeconds: nil,
 			wantGraceSeconds:   ptr.To[int64](600),
 			wantEvalCalled:     true,
 		},
 		"Audit mode never translates walltime label": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Label(controllerconsts.WalltimeLabel, "10h").
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					EnforcementMode: walltimeutil.EnforcementModeAudit,
-					DecisionOutcome: walltimeutil.DecisionOutcomeAudit,
-					AuditFindings: []walltimeutil.AuditFinding{{
-						PolicyName: "audit-policy",
-						Action:     "reject",
-						Reason:     "MaxWall",
-						Message:    "would exceed max walltime",
-					}},
-				},
-			},
+			workload: makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "10h").Obj(),
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				EnforcementMode: walltimeutil.EnforcementModeAudit,
+				DecisionOutcome: walltimeutil.DecisionOutcomeAudit,
+				AuditFindings: []walltimeutil.AuditFinding{{
+					PolicyName: "audit-policy", Action: "reject", Reason: "MaxWall", Message: "would exceed max walltime",
+				}},
+			}},
 			wantMaxExecSeconds:  nil,
 			wantRequestedToEval: ptr.To[int32](36000),
 			wantEvalCalled:      true,
 		},
 		"preserves already-set spec.maximumExecutionTimeSeconds without overwriting": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(1800).
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				result: walltimeutil.EvaluationResult{
-					DefaultedWalltimeSeconds: ptr.To[int32](14400),
-					EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-					DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
-				},
-			},
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(1800).Obj(),
+			evaluator: &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+				DefaultedWalltimeSeconds: ptr.To[int32](14400),
+				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+				DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
+			}},
 			wantMaxExecSeconds: ptr.To[int32](1800),
 			wantEvalCalled:     false,
 		},
 		"dual-label conflict does not mutate in Default": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+			workload: makeQueueWorkload().
 				Label(controllerconsts.WalltimeLabel, "10h").
-				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").
-				Obj(),
+				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").Obj(),
 			evaluator:          &fakeWalltimeEvaluator{},
 			wantMaxExecSeconds: nil,
 			wantEvalCalled:     false,
 		},
 		"malformed walltime label does not mutate in Default": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.WalltimeLabel, "not-a-duration").
-				Obj(),
+			workload:           makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "not-a-duration").Obj(),
 			evaluator:          &fakeWalltimeEvaluator{},
 			wantMaxExecSeconds: nil,
 			wantEvalCalled:     false,
 		},
 		"evaluator error fails closed without mutating Workload": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.WalltimeLabel, "10h").
-				Obj(),
-			evaluator: &fakeWalltimeEvaluator{
-				err: errors.New("policy cache unavailable"),
-			},
+			workload:            makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "10h").Obj(),
+			evaluator:           &fakeWalltimeEvaluator{err: errors.New("policy cache unavailable")},
 			wantMaxExecSeconds:  nil,
 			wantErr:             true,
 			wantRequestedToEval: ptr.To[int32](36000),
@@ -387,11 +333,8 @@ func TestWorkloadWebhookDefaultWalltime(t *testing.T) {
 
 func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 	type metricExpectation struct {
-		policy string
-		mode   string
-		action string
-		reason string
-		value  float64
+		policy, mode, action, reason string
+		value                        float64
 	}
 
 	testCases := map[string]struct {
@@ -407,80 +350,43 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 		wantGraceUnchanged   *int64
 	}{
 		"rejects conflicting walltime and max-exec-time-seconds labels": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+			workload: makeQueueWorkload().
 				Label(controllerconsts.WalltimeLabel, "10h").
-				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").
-				Obj(),
-			wantErrSubstrings: []string{
-				"metadata.labels[kueue.x-k8s.io/walltime]",
-				walltimeutil.ErrDualLabelConflict.Error(),
-			},
-			wantEvalCalled:  false,
-			wantTotalSeries: 0,
+				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").Obj(),
+			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", walltimeutil.ErrDualLabelConflict.Error()},
+			wantEvalCalled:    false,
 		},
 		"rejects malformed walltime duration label": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.WalltimeLabel, "1.5h").
-				Obj(),
-			wantErrSubstrings: []string{
-				"metadata.labels[kueue.x-k8s.io/walltime]",
-				"invalid walltime duration",
-			},
-			wantEvalCalled:  false,
-			wantTotalSeries: 0,
+			workload:          makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "1.5h").Obj(),
+			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", "invalid walltime duration"},
+			wantEvalCalled:    false,
 		},
 		"rejects zero walltime duration label": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.WalltimeLabel, "0h").
-				Obj(),
-			wantErrSubstrings: []string{
-				"metadata.labels[kueue.x-k8s.io/walltime]",
-				"greater than 0",
-			},
-			wantEvalCalled:  false,
-			wantTotalSeries: 0,
+			workload:          makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "0h").Obj(),
+			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", "greater than 0"},
+			wantEvalCalled:    false,
 		},
 		"rejects malformed max-exec-time-seconds label": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.MaxExecTimeSecondsLabel, "-10").
-				Obj(),
-			wantErrSubstrings: []string{
-				"metadata.labels[kueue.x-k8s.io/max-exec-time-seconds]",
-				"greater than 0",
-			},
-			wantEvalCalled:  false,
-			wantTotalSeries: 0,
+			workload:          makeQueueWorkload().Label(controllerconsts.MaxExecTimeSecondsLabel, "-10").Obj(),
+			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/max-exec-time-seconds]", "greater than 0"},
+			wantEvalCalled:    false,
 		},
 		"DefaultTime injection returns warnings and increments decision metric": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Obj(),
+			workload: makeQueueWorkload().Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				DefaultedWalltimeSeconds: ptr.To[int32](14400),
 				EffectiveWalltimeSeconds: ptr.To[int32](14400),
 				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
-				Warnings: []string{
-					"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h).",
-				},
+				Warnings:                 []string{"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h)."},
 			},
-			wantWarnings: admission.Warnings{
-				"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h).",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "unknown",
-				mode:   "Enforce",
-				action: "default",
-				reason: "DefaultTime",
-				value:  1,
-			}},
+			wantWarnings:    admission.Warnings{"no walltime specified; applied default 4h (14400s) from LocalQueue policy standard-tenant-queues (max: 48h)."},
+			wantEvalCalled:  true,
+			wantMetrics:     []metricExpectation{{"unknown", "Enforce", "default", "DefaultTime", 1}},
 			wantTotalSeries: 1,
 		},
 		"DefaultTime injection without evaluator Warnings still synthesizes non-empty warning": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Obj(),
+			workload: makeQueueWorkload().Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				DefaultedWalltimeSeconds: ptr.To[int32](14400),
 				EffectiveWalltimeSeconds: ptr.To[int32](14400),
@@ -489,14 +395,8 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 			},
 			wantNonEmptyWarnings: true,
 			wantEvalCalled:       true,
-			wantMetrics: []metricExpectation{{
-				policy: "unknown",
-				mode:   "Enforce",
-				action: "default",
-				reason: "DefaultTime",
-				value:  1,
-			}},
-			wantTotalSeries: 1,
+			wantMetrics:          []metricExpectation{{"unknown", "Enforce", "default", "DefaultTime", 1}},
+			wantTotalSeries:      1,
 		},
 		"Audit mode never rejects, returns Audit warnings, and increments Audit metric": {
 			workload: makeWorkloadWithGrace(testWorkloadName, testWorkloadNamespace, ptr.To[int64](900)),
@@ -504,9 +404,7 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 				DefaultedWalltimeSeconds: ptr.To[int32](14400),
 				EnforcementMode:          walltimeutil.EnforcementModeAudit,
 				DecisionOutcome:          walltimeutil.DecisionOutcomeAudit,
-				Warnings: []string{
-					"[Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode.",
-				},
+				Warnings:                 []string{"[Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode."},
 				AuditFindings: []walltimeutil.AuditFinding{{
 					PolicyName: "standard-tenant-queues",
 					Action:     "default",
@@ -514,81 +412,42 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 					Message:    "no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode.",
 				}},
 			},
-			wantWarnings: admission.Warnings{
-				"[Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode.",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "standard-tenant-queues",
-				mode:   "Audit",
-				action: "default",
-				reason: "DefaultTime",
-				value:  1,
-			}},
+			wantWarnings:       admission.Warnings{"[Audit] no walltime specified; policy standard-tenant-queues would apply default 4h under Enforce mode."},
+			wantEvalCalled:     true,
+			wantMetrics:        []metricExpectation{{"standard-tenant-queues", "Audit", "default", "DefaultTime", 1}},
 			wantTotalSeries:    1,
 			wantGraceUnchanged: ptr.To[int64](900),
 		},
 		"Audit mode synthesizes warning when evaluator only populates AuditFindings": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(259200).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeAudit,
 				DecisionOutcome: walltimeutil.DecisionOutcomeAudit,
 				AuditFindings: []walltimeutil.AuditFinding{{
-					PolicyName: "tenant-max",
-					Action:     "reject",
-					Reason:     "MaxWall",
-					Message:    "requested 72h exceeds effective max 48h",
+					PolicyName: "tenant-max", Action: "reject", Reason: "MaxWall", Message: "requested 72h exceeds effective max 48h",
 				}},
 			},
-			wantWarnings: admission.Warnings{
-				"[Audit] requested 72h exceeds effective max 48h",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "tenant-max",
-				mode:   "Audit",
-				action: "reject",
-				reason: "MaxWall",
-				value:  1,
-			}},
+			wantWarnings:    admission.Warnings{"[Audit] requested 72h exceeds effective max 48h"},
+			wantEvalCalled:  true,
+			wantMetrics:     []metricExpectation{{"tenant-max", "Audit", "reject", "MaxWall", 1}},
 			wantTotalSeries: 1,
 		},
 		"Audit mode defensively refuses to reject even if Violations slice is populated": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(259200).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeAudit,
 				DecisionOutcome: walltimeutil.DecisionOutcomeAudit,
 				Violations: []walltimeutil.Violation{{
-					PolicyName: "audit-policy",
-					Field:      "duration",
-					Reason:     "MaxWall",
-					Message:    "requested 72h exceeds max 48h",
+					PolicyName: "audit-policy", Field: "duration", Reason: "MaxWall", Message: "requested 72h exceeds max 48h",
 				}},
 			},
-			wantWarnings: admission.Warnings{
-				"[Audit] requested 72h exceeds max 48h",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "audit-policy",
-				mode:   "Audit",
-				action: "reject",
-				reason: "MaxWall",
-				value:  1,
-			}},
+			wantWarnings:    admission.Warnings{"[Audit] requested 72h exceeds max 48h"},
+			wantEvalCalled:  true,
+			wantMetrics:     []metricExpectation{{"audit-policy", "Audit", "reject", "MaxWall", 1}},
 			wantTotalSeries: 1,
 		},
 		"Enforce rejects MaxWall violation and records metric": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(259200).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
@@ -599,19 +458,10 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 					Message:    "requested 72h exceeds effective max 48h (LocalQueue policy standard-tenant-queues)",
 				}},
 			},
-			wantErrSubstrings: []string{
-				"spec.maximumExecutionTimeSeconds",
-				"requested 72h exceeds effective max 48h",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "standard-tenant-queues",
-				mode:   "Enforce",
-				action: "reject",
-				reason: "MaxWall",
-				value:  1,
-			}},
-			wantTotalSeries: 1,
+			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "requested 72h exceeds effective max 48h"},
+			wantEvalCalled:    true,
+			wantMetrics:       []metricExpectation{{"standard-tenant-queues", "Enforce", "reject", "MaxWall", 1}},
+			wantTotalSeries:   1,
 		},
 		"Enforce rejects gracePeriod ceiling violation without modifying terminationGracePeriodSeconds": {
 			workload: makeWorkloadWithGrace(testWorkloadName, testWorkloadNamespace, ptr.To[int64](600)),
@@ -625,27 +475,14 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 					Message:    "terminationGracePeriodSeconds 600s exceeds policy gracePeriodSeconds ceiling 300s",
 				}},
 			},
-			wantErrSubstrings: []string{
-				"spec.podSets",
-				"terminationGracePeriodSeconds 600s exceeds policy gracePeriodSeconds ceiling 300s",
-				"gpu-partition-policy",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "gpu-partition-policy",
-				mode:   "Enforce",
-				action: "reject",
-				reason: "GracePeriodExceeded",
-				value:  1,
-			}},
+			wantErrSubstrings:  []string{"spec.podSets", "terminationGracePeriodSeconds 600s exceeds policy gracePeriodSeconds ceiling 300s", "gpu-partition-policy"},
+			wantEvalCalled:     true,
+			wantMetrics:        []metricExpectation{{"gpu-partition-policy", "Enforce", "reject", "GracePeriodExceeded", 1}},
 			wantTotalSeries:    1,
 			wantGraceUnchanged: ptr.To[int64](600),
 		},
 		"Enforce rejects MaxTRESMinsPerJob violation and records metric": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(172800).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(172800).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
@@ -656,25 +493,13 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 					Message:    "requested nvidia.com/gpu resource-time 5529600s exceeds limit 1382400s",
 				}},
 			},
-			wantErrSubstrings: []string{
-				"spec.podSets",
-				"nvidia.com/gpu",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "gpu-budget-policy",
-				mode:   "Enforce",
-				action: "reject",
-				reason: "MaxTRESMinsPerJob",
-				value:  1,
-			}},
-			wantTotalSeries: 1,
+			wantErrSubstrings: []string{"spec.podSets", "nvidia.com/gpu"},
+			wantEvalCalled:    true,
+			wantMetrics:       []metricExpectation{{"gpu-budget-policy", "Enforce", "reject", "MaxTRESMinsPerJob", 1}},
+			wantTotalSeries:   1,
 		},
 		"Enforce rejects PolicyConflict fail-closed with conflict metric action": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(3600).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(3600).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
@@ -685,65 +510,39 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 					Message:    "conflicting WalltimePolicies policy-a and policy-b target LocalQueue h100-queue",
 				}},
 			},
-			wantErrSubstrings: []string{
-				"spec",
-				"conflicting WalltimePolicies",
-			},
-			wantEvalCalled: true,
-			wantMetrics: []metricExpectation{{
-				policy: "policy-a",
-				mode:   "Enforce",
-				action: "conflict",
-				reason: "PolicyConflict",
-				value:  1,
-			}},
-			wantTotalSeries: 1,
+			wantErrSubstrings: []string{"spec", "conflicting WalltimePolicies"},
+			wantEvalCalled:    true,
+			wantMetrics:       []metricExpectation{{"policy-a", "Enforce", "conflict", "PolicyConflict", 1}},
+			wantTotalSeries:   1,
 		},
 		"Enforce fail-closed when DecisionOutcomeDeny has empty Violations": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Obj(),
+			workload: makeQueueWorkload().Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
 			},
 			wantErrSubstrings: []string{"denied by walltime policy"},
 			wantEvalCalled:    true,
-			wantMetrics: []metricExpectation{{
-				policy: "unknown",
-				mode:   "Enforce",
-				action: "reject",
-				reason: "PolicyViolation",
-				value:  1,
-			}},
-			wantTotalSeries: 1,
+			wantMetrics:       []metricExpectation{{"unknown", "Enforce", "reject", "PolicyViolation", 1}},
+			wantTotalSeries:   1,
 		},
 		"evaluator internal error fails closed": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Obj(),
+			workload:          makeQueueWorkload().Obj(),
 			evalErr:           errors.New("clusterqueue lookup failed"),
 			wantErrSubstrings: []string{"evaluating walltime policy", "clusterqueue lookup failed"},
 			wantEvalCalled:    true,
-			wantTotalSeries:   0,
 		},
 		"Enforce compliant workload passes with no warnings and no decision metrics": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(3600).
-				Obj(),
+			workload: makeQueueWorkload().MaximumExecutionTimeSeconds(3600).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EffectiveWalltimeSeconds: ptr.To[int32](3600),
 				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
 			},
-			wantEvalCalled:  true,
-			wantTotalSeries: 0,
+			wantEvalCalled: true,
 		},
 		"mixed Enforce DefaultTime plus Audit finding emits both warnings and metrics without duplicates": {
-			workload: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				Obj(),
+			workload: makeQueueWorkload().Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				DefaultedWalltimeSeconds: ptr.To[int32](14400),
 				EffectiveWalltimeSeconds: ptr.To[int32](14400),
@@ -751,20 +550,14 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 				DecisionOutcome:          walltimeutil.DecisionOutcomeDefaulted,
 				Warnings:                 []string{"applied default 4h from clusterqueue policy"},
 				AuditFindings: []walltimeutil.AuditFinding{{
-					PolicyName: "audit-lq-policy",
-					Action:     "reject",
-					Reason:     "MaxTRESMinsPerJob",
-					Message:    "would exceed GPU-hours limit",
+					PolicyName: "audit-lq-policy", Action: "reject", Reason: "MaxTRESMinsPerJob", Message: "would exceed GPU-hours limit",
 				}},
 			},
-			wantWarnings: admission.Warnings{
-				"applied default 4h from clusterqueue policy",
-				"[Audit] would exceed GPU-hours limit",
-			},
+			wantWarnings:   admission.Warnings{"applied default 4h from clusterqueue policy", "[Audit] would exceed GPU-hours limit"},
 			wantEvalCalled: true,
 			wantMetrics: []metricExpectation{
-				{policy: "unknown", mode: "Enforce", action: "default", reason: "DefaultTime", value: 1},
-				{policy: "audit-lq-policy", mode: "Audit", action: "reject", reason: "MaxTRESMinsPerJob", value: 1},
+				{"unknown", "Enforce", "default", "DefaultTime", 1},
+				{"audit-lq-policy", "Audit", "reject", "MaxTRESMinsPerJob", 1},
 			},
 			wantTotalSeries: 2,
 		},
@@ -775,10 +568,7 @@ func TestWorkloadWebhookValidateCreateWalltime(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
 			resetWalltimeDecisionMetrics(t)
 
-			eval := &fakeWalltimeEvaluator{
-				result: tc.evalResult,
-				err:    tc.evalErr,
-			}
+			eval := &fakeWalltimeEvaluator{result: tc.evalResult, err: tc.evalErr}
 			wh := NewWorkloadWebhook(WithWalltimeEvaluator(eval))
 			wl := tc.workload.DeepCopy()
 			origCopy := wl.DeepCopy()
@@ -874,26 +664,16 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 				Template: corev1.PodTemplateSpec{
 					Spec: corev1.PodSpec{
 						TerminationGracePeriodSeconds: ptr.To[int64](300),
-						Overhead: corev1.ResourceList{
-							corev1.ResourceCPU: resource.MustParse("500m"),
-						},
+						Overhead:                      corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
 						InitContainers: []corev1.Container{
 							{
 								Name:          "sidecar-logger",
 								RestartPolicy: &sidecarPolicy,
-								Resources: corev1.ResourceRequirements{
-									Requests: corev1.ResourceList{
-										corev1.ResourceCPU: resource.MustParse("500m"),
-									},
-								},
+								Resources:     corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
 							},
 							{
-								Name: "init-weights",
-								Resources: corev1.ResourceRequirements{
-									Requests: corev1.ResourceList{
-										corev1.ResourceCPU: resource.MustParse("10"),
-									},
-								},
+								Name:      "init-weights",
+								Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}},
 							},
 						},
 						Containers: []corev1.Container{{
@@ -919,12 +699,8 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 					Spec: corev1.PodSpec{
 						TerminationGracePeriodSeconds: ptr.To[int64](450),
 						Containers: []corev1.Container{{
-							Name: "unused",
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("16"),
-								},
-							},
+							Name:      "unused",
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("16")}},
 						}},
 					},
 				},
@@ -932,13 +708,11 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 		).Obj()
 
 	origWL := wl.DeepCopy()
-	eval := &fakeWalltimeEvaluator{
-		result: walltimeutil.EvaluationResult{
-			EffectiveWalltimeSeconds: ptr.To[int32](43200),
-			EnforcementMode:          walltimeutil.EnforcementModeEnforce,
-			DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
-		},
-	}
+	eval := &fakeWalltimeEvaluator{result: walltimeutil.EvaluationResult{
+		EffectiveWalltimeSeconds: ptr.To[int32](43200),
+		EnforcementMode:          walltimeutil.EnforcementModeEnforce,
+		DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
+	}}
 	wh := NewWorkloadWebhook(WithWalltimeEvaluator(eval))
 
 	if _, err := wh.ValidateCreate(context.Background(), wl); err != nil {
@@ -952,14 +726,8 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 	}
 
 	got := eval.inputs[0]
-	if got.Namespace != "team-ml" {
-		t.Errorf("Namespace = %q; want %q", got.Namespace, "team-ml")
-	}
-	if got.QueueName != "h100-training" {
-		t.Errorf("QueueName = %q; want %q", got.QueueName, "h100-training")
-	}
-	if got.PriorityClassName != "qos-high-priority" {
-		t.Errorf("PriorityClassName = %q; want %q", got.PriorityClassName, "qos-high-priority")
+	if got.Namespace != "team-ml" || got.QueueName != "h100-training" || got.PriorityClassName != "qos-high-priority" {
+		t.Errorf("input identity = (%q, %q, %q); want (team-ml, h100-training, qos-high-priority)", got.Namespace, got.QueueName, got.PriorityClassName)
 	}
 	if !ptr.Equal(got.RequestedWalltimeSeconds, ptr.To[int32](43200)) {
 		t.Errorf("RequestedWalltimeSeconds = %v; want 43200", ptrVal(got.RequestedWalltimeSeconds))
@@ -968,16 +736,9 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 		t.Errorf("MaxTerminationGraceSeconds = %v; want 450", ptrVal64(got.MaxTerminationGraceSeconds))
 	}
 
-	// Verify CPU:
-	//   driver: 2 * 1 = 2
-	//   workers: max(init=(0.5 sidecar + 10 init)=10.5, main=(0.5 sidecar + 8 main)=8.5) + 0.5 overhead = 11 * 4 = 44
-	//   total CPU = 46
-	// Verify Memory:
-	//   driver: 4Gi * 1 = 4Gi
-	//   workers: 32Gi * 4 = 128Gi
-	//   total Memory = 132Gi
-	// Verify GPU:
-	//   workers: 8 * 4 = 32 (scaled-to-zero count=0 excluded)
+	// CPU: driver 2*1 + workers (max(0.5+10, 0.5+8)+0.5)*4 = 2 + 44 = 46
+	// Memory: driver 4Gi*1 + workers 32Gi*4 = 132Gi
+	// GPU: workers 8*4 = 32 (scaled-to-zero count=0 excluded)
 	wantResources := corev1.ResourceList{
 		corev1.ResourceCPU:                    resource.MustParse("46"),
 		corev1.ResourceMemory:                 resource.MustParse("132Gi"),
@@ -985,12 +746,8 @@ func TestBuildWalltimeInputMultiPodSetAggregation(t *testing.T) {
 	}
 	for name, wantQty := range wantResources {
 		gotQty, ok := got.TotalResources[name]
-		if !ok {
-			t.Errorf("TotalResources missing %q", name)
-			continue
-		}
-		if gotQty.Cmp(wantQty) != 0 {
-			t.Errorf("TotalResources[%q] = %s; want %s", name, gotQty.String(), wantQty.String())
+		if !ok || gotQty.Cmp(wantQty) != 0 {
+			t.Errorf("TotalResources[%q] = %v (present=%v); want %s", name, gotQty.String(), ok, wantQty.String())
 		}
 	}
 	if len(got.TotalResources) != len(wantResources) {
@@ -1024,20 +781,13 @@ func TestBuildWalltimeInputPriorityClassAndGraceBoundaries(t *testing.T) {
 			Label(controllerconsts.QueueLabel, "label-queue").
 			Label(controllerconsts.WorkloadPriorityClassLabel, "label-qos").
 			PodSets(kueue.PodSet{
-				Name:  "main",
-				Count: 1,
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						TerminationGracePeriodSeconds: ptr.To[int64](0),
-					},
-				},
+				Name:     "main",
+				Count:    1,
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: ptr.To[int64](0)}},
 			}).Obj()
 		input := buildWalltimeInput(wl, nil)
-		if input.QueueName != "label-queue" {
-			t.Errorf("QueueName = %q; want %q", input.QueueName, "label-queue")
-		}
-		if input.PriorityClassName != "label-qos" {
-			t.Errorf("PriorityClassName = %q; want %q", input.PriorityClassName, "label-qos")
+		if input.QueueName != "label-queue" || input.PriorityClassName != "label-qos" {
+			t.Errorf("got (queue=%q, pc=%q); want (label-queue, label-qos)", input.QueueName, input.PriorityClassName)
 		}
 		if !ptr.Equal(input.MaxTerminationGraceSeconds, ptr.To[int64](0)) {
 			t.Errorf("MaxTerminationGraceSeconds = %v; want 0", ptrVal64(input.MaxTerminationGraceSeconds))
@@ -1047,9 +797,7 @@ func TestBuildWalltimeInputPriorityClassAndGraceBoundaries(t *testing.T) {
 
 func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 	admittedWorkload := func(maxExec *int32, labels map[string]string) *kueue.Workload {
-		wl := testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-			Queue("h100-queue").
-			Obj()
+		wl := makeQueueWorkload().Obj()
 		wl.Spec.MaximumExecutionTimeSeconds = maxExec
 		if labels != nil {
 			wl.Labels = labels
@@ -1077,49 +825,41 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			newWL:             admittedWorkload(ptr.To[int32](7200), nil),
 			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects decreasing maximumExecutionTimeSeconds": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			newWL:             admittedWorkload(ptr.To[int32](1800), nil),
 			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects adding maximumExecutionTimeSeconds": {
 			oldWL:             admittedWorkload(nil, nil),
 			newWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects removing maximumExecutionTimeSeconds": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			newWL:             admittedWorkload(nil, nil),
 			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects removing walltime label": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.WalltimeLabel: "1h"}),
 			newWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects changing walltime label": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.WalltimeLabel: "1h"}),
 			newWL:             admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.WalltimeLabel: "2h"}),
 			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects removing empty walltime label": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.WalltimeLabel: ""}),
 			newWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload rejects removing max-exec-time-seconds label": {
 			oldWL:             admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.MaxExecTimeSecondsLabel: "3600"}),
 			newWL:             admittedWorkload(ptr.To[int32](3600), nil),
 			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/max-exec-time-seconds]", "immutable"},
-			wantEvalCalled:    false,
 		},
 		"admitted workload allows status-only update (expiresAt / eviction) without calling evaluator": {
 			oldWL: admittedWorkload(ptr.To[int32](3600), map[string]string{controllerconsts.WalltimeLabel: "1h"}),
@@ -1133,14 +873,9 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
 				Violations: []walltimeutil.Violation{{
-					PolicyName: "tightened-policy",
-					Field:      "duration",
-					Reason:     "MaxWall",
-					Message:    "would fail if re-evaluated",
+					PolicyName: "tightened-policy", Field: "duration", Reason: "MaxWall", Message: "would fail if re-evaluated",
 				}},
 			},
-			wantEvalCalled:  false,
-			wantMetricCount: 0,
 		},
 		"admitted workload allows deactivation (spec.active=false) without calling evaluator": {
 			oldWL: admittedWorkload(ptr.To[int32](3600), nil),
@@ -1149,44 +884,26 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 				wl.Spec.Active = ptr.To(false)
 				return wl
 			}(),
-			evalErr:         errors.New("should not be called"),
-			wantEvalCalled:  false,
-			wantMetricCount: 0,
+			evalErr: errors.New("should not be called"),
 		},
 		"pre-admission update within policy succeeds": {
-			oldWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(3600).
-				Obj(),
-			newWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(7200).
-				Obj(),
+			oldWL: makeQueueWorkload().MaximumExecutionTimeSeconds(3600).Obj(),
+			newWL: makeQueueWorkload().MaximumExecutionTimeSeconds(7200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EffectiveWalltimeSeconds: ptr.To[int32](7200),
 				EnforcementMode:          walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome:          walltimeutil.DecisionOutcomeAllow,
 			},
-			wantEvalCalled:  true,
-			wantMetricCount: 0,
+			wantEvalCalled: true,
 		},
 		"pre-admission update exceeding MaxWall is rejected": {
-			oldWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(3600).
-				Obj(),
-			newWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(259200).
-				Obj(),
+			oldWL: makeQueueWorkload().MaximumExecutionTimeSeconds(3600).Obj(),
+			newWL: makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
 				Violations: []walltimeutil.Violation{{
-					PolicyName: "standard-tenant-queues",
-					Field:      "duration",
-					Reason:     "MaxWall",
-					Message:    "requested 72h exceeds effective max 48h",
+					PolicyName: "standard-tenant-queues", Field: "duration", Reason: "MaxWall", Message: "requested 72h exceeds effective max 48h",
 				}},
 			},
 			wantErrSubstrings: []string{"spec.maximumExecutionTimeSeconds", "requested 72h exceeds effective max 48h"},
@@ -1200,10 +917,7 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 				EnforcementMode: walltimeutil.EnforcementModeEnforce,
 				DecisionOutcome: walltimeutil.DecisionOutcomeDeny,
 				Violations: []walltimeutil.Violation{{
-					PolicyName: "gpu-partition",
-					Field:      "gracePeriod",
-					Reason:     "GracePeriodExceeded",
-					Message:    "terminationGracePeriodSeconds 600s exceeds ceiling 300s",
+					PolicyName: "gpu-partition", Field: "gracePeriod", Reason: "GracePeriodExceeded", Message: "terminationGracePeriodSeconds 600s exceeds ceiling 300s",
 				}},
 			},
 			wantErrSubstrings: []string{"spec.podSets", "terminationGracePeriodSeconds 600s exceeds ceiling 300s"},
@@ -1211,36 +925,20 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 			wantMetricCount:   1,
 		},
 		"pre-admission update adding dual-label conflict is rejected": {
-			oldWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+			oldWL: makeQueueWorkload().Label(controllerconsts.WalltimeLabel, "10h").Obj(),
+			newWL: makeQueueWorkload().
 				Label(controllerconsts.WalltimeLabel, "10h").
-				Obj(),
-			newWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Label(controllerconsts.WalltimeLabel, "10h").
-				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").
-				Obj(),
-			wantErrSubstrings: []string{
-				"metadata.labels[kueue.x-k8s.io/walltime]",
-				walltimeutil.ErrDualLabelConflict.Error(),
-			},
-			wantEvalCalled: false,
+				Label(controllerconsts.MaxExecTimeSecondsLabel, "36000").Obj(),
+			wantErrSubstrings: []string{"metadata.labels[kueue.x-k8s.io/walltime]", walltimeutil.ErrDualLabelConflict.Error()},
 		},
 		"pre-admission update in Audit mode returns warning and does not reject": {
-			oldWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(3600).
-				Obj(),
-			newWL: testingutil.MakeWorkload(testWorkloadName, testWorkloadNamespace).
-				Queue("h100-queue").
-				MaximumExecutionTimeSeconds(259200).
-				Obj(),
+			oldWL: makeQueueWorkload().MaximumExecutionTimeSeconds(3600).Obj(),
+			newWL: makeQueueWorkload().MaximumExecutionTimeSeconds(259200).Obj(),
 			evalResult: walltimeutil.EvaluationResult{
 				EnforcementMode: walltimeutil.EnforcementModeAudit,
 				DecisionOutcome: walltimeutil.DecisionOutcomeAudit,
 				AuditFindings: []walltimeutil.AuditFinding{{
-					PolicyName: "audit-tenant",
-					Action:     "reject",
-					Reason:     "MaxWall",
-					Message:    "requested 72h exceeds effective max 48h",
+					PolicyName: "audit-tenant", Action: "reject", Reason: "MaxWall", Message: "requested 72h exceeds effective max 48h",
 				}},
 			},
 			wantWarnings:    admission.Warnings{"[Audit] requested 72h exceeds effective max 48h"},
@@ -1254,10 +952,7 @@ func TestWorkloadWebhookValidateUpdateWalltime(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
 			resetWalltimeDecisionMetrics(t)
 
-			eval := &fakeWalltimeEvaluator{
-				result: tc.evalResult,
-				err:    tc.evalErr,
-			}
+			eval := &fakeWalltimeEvaluator{result: tc.evalResult, err: tc.evalErr}
 			wh := NewWorkloadWebhook(WithWalltimeEvaluator(eval))
 			oldWL := tc.oldWL.DeepCopy()
 			newWL := tc.newWL.DeepCopy()
@@ -1311,12 +1006,8 @@ func makeWorkloadWithGrace(name, ns string, grace *int64) *kueue.Workload {
 				Spec: corev1.PodSpec{
 					TerminationGracePeriodSeconds: grace,
 					Containers: []corev1.Container{{
-						Name: "worker",
-						Resources: corev1.ResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceCPU: resource.MustParse("4"),
-							},
-						},
+						Name:      "worker",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
 					}},
 				},
 			},
