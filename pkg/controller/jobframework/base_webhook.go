@@ -25,12 +25,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"sigs.k8s.io/kueue/pkg/controller/jobframework/webhook"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 // BaseWebhook applies basic defaulting and validation for jobs.
 type BaseWebhook struct {
 	ManageJobsWithoutQueueName bool
 	FromObject                 func(runtime.Object) GenericJob
+	WalltimeEvaluator          walltimeutil.Evaluator
 }
 
 func BaseWebhookFactory(job GenericJob, fromObject func(runtime.Object) GenericJob) func(ctrl.Manager, ...Option) error {
@@ -39,6 +41,7 @@ func BaseWebhookFactory(job GenericJob, fromObject func(runtime.Object) GenericJ
 		wh := &BaseWebhook{
 			ManageJobsWithoutQueueName: options.ManageJobsWithoutQueueName,
 			FromObject:                 fromObject,
+			WalltimeEvaluator:          options.WalltimeEvaluator,
 		}
 		return webhook.WebhookManagedBy(mgr).
 			For(job.Object()).
@@ -56,7 +59,7 @@ func (w *BaseWebhook) Default(ctx context.Context, obj runtime.Object) error {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(5).Info("Applying defaults", "job", klog.KObj(job.Object()))
 	ApplyDefaultForSuspend(job, w.ManageJobsWithoutQueueName)
-	return nil
+	return ApplyDefaultWalltime(ctx, job, w.WalltimeEvaluator)
 }
 
 var _ admission.CustomValidator = &BaseWebhook{}
@@ -70,7 +73,9 @@ func (w *BaseWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (a
 	if jobWithValidation, ok := job.(JobWithValidation); ok {
 		allErrs = append(allErrs, jobWithValidation.ValidateOnCreate()...)
 	}
-	return nil, allErrs.ToAggregate()
+	warnings, walltimeErrs := ValidateWalltimeOnCreate(ctx, job, w.WalltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -83,7 +88,9 @@ func (w *BaseWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj runtime
 	if jobWithValidation, ok := newJob.(JobWithValidation); ok {
 		allErrs = append(allErrs, jobWithValidation.ValidateOnUpdate(oldJob)...)
 	}
-	return nil, allErrs.ToAggregate()
+	warnings, walltimeErrs := ValidateWalltimeOnUpdate(ctx, oldJob, newJob, w.WalltimeEvaluator)
+	allErrs = append(allErrs, walltimeErrs...)
+	return warnings, allErrs.ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type

@@ -31,7 +31,9 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 // GenericJob if the interface which needs to be implemented by all jobs
@@ -157,12 +159,26 @@ func QueueNameForObject(object client.Object) string {
 }
 
 func MaximumExecutionTimeSeconds(job GenericJob) *int32 {
-	strVal, found := job.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
-	if !found {
+	labels := job.Object().GetLabels()
+	maxExecVal, hasMaxExec := labels[constants.MaxExecTimeSecondsLabel]
+
+	if features.Enabled(features.WalltimePolicy) {
+		if walltimeVal, hasWalltime := labels[constants.WalltimeLabel]; hasWalltime {
+			if !hasMaxExec || hasWebhookOwnedMaxExec(job.Object(), maxExecVal) {
+				v, err := walltimeutil.ParseDuration(walltimeVal)
+				if err != nil {
+					return nil
+				}
+				return ptr.To(v)
+			}
+		}
+	}
+
+	if !hasMaxExec {
 		return nil
 	}
 
-	v, err := strconv.ParseInt(strVal, 10, 32)
+	v, err := strconv.ParseInt(maxExecVal, 10, 32)
 	if err != nil || v <= 0 {
 		return nil
 	}

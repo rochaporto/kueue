@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/maps"
 	utilpriority "sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/util/slices"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -96,6 +97,7 @@ type Options struct {
 	Queues                    *queue.Manager
 	Cache                     *cache.Cache
 	Clock                     clock.Clock
+	WalltimeEvaluator         walltimeutil.Evaluator
 }
 
 // Option configures the reconciler.
@@ -197,6 +199,14 @@ func WithCache(c *cache.Cache) Option {
 func WithClock(_ testing.TB, c clock.Clock) Option {
 	return func(o *Options) {
 		o.Clock = c
+	}
+}
+
+// WithWalltimeEvaluator configures the walltime policy evaluator used by
+// jobframework webhooks when the WalltimePolicy feature gate is enabled.
+func WithWalltimeEvaluator(eval walltimeutil.Evaluator) Option {
+	return func(o *Options) {
+		o.WalltimeEvaluator = eval
 	}
 }
 
