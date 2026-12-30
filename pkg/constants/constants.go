@@ -18,6 +18,8 @@ package constants
 
 import (
 	"time"
+
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 )
 
 const (
@@ -43,4 +45,14 @@ const (
 
 	// ManagedByKueueLabel label that signalize that an object is managed by Kueue
 	ManagedByKueueLabel = "kueue.x-k8s.io/managed"
+
+	// InFlightWalltimeLimitExceeded is the QuotaReserved=False condition reason
+	// set on a Workload when admitting it would exceed an applicable
+	// WalltimePolicy's inFlightLimit.
+	InFlightWalltimeLimitExceeded = kueue.WorkloadReasonInFlightWalltimeLimitExceeded
+
+	// DefaultInFlightBurnDownMinRequeueInterval is the default minimum requeue
+	// interval used to clamp per-scope burn-down wake-up timers for workloads
+	// held on WalltimePolicy.spec.inFlightLimit.
+	DefaultInFlightBurnDownMinRequeueInterval = 30 * time.Second
 )
