@@ -39,6 +39,7 @@ import (
 	utilindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/hierarchy"
+	"sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -111,6 +112,7 @@ type Cache struct {
 	hm hierarchy.Manager[*clusterQueue, *cohort]
 
 	tasCache TASCache
+	inFlight *inFlightCacheState
 }
 
 func New(client client.Client, opts ...Option) *Cache {
@@ -368,6 +370,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 	if err != nil {
 		return err
 	}
+	c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", cq.Name), cq.Labels)
 
 	// On controller restart, an add ClusterQueue event may come after
 	// add queue and workload, so here we explicitly list and add existing queues
@@ -388,6 +391,7 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 		}
 		qImpl.resetFlavorsAndResources(cqImpl.resourceNode.Usage, cqImpl.AdmittedUsage)
 		cqImpl.localQueues[qKey] = qImpl
+		c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, q.Namespace, q.Name), q.Labels)
 	}
 	var workloads kueue.WorkloadList
 	if err := c.client.List(ctx, &workloads, client.MatchingFields{utilindexer.WorkloadClusterQueueKey: cq.Name}); err != nil {
@@ -421,18 +425,28 @@ func (c *Cache) UpdateClusterQueue(cq *kueue.ClusterQueue) error {
 		}
 		qImpl.resetFlavorsAndResources(cqImpl.resourceNode.Usage, cqImpl.AdmittedUsage)
 	}
+	c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", cq.Name), cq.Labels)
+	if oldParent != cqImpl.Parent() {
+		c.resyncClusterQueueWorkloadsInFlightLocked(cqImpl)
+	}
+	c.pruneStaleInFlightMetricsLocked()
 	return nil
 }
 
 func (c *Cache) DeleteClusterQueue(cq *kueue.ClusterQueue) {
 	c.Lock()
 	defer c.Unlock()
-	_, ok := c.hm.ClusterQueues[cq.Name]
+	cqImpl, ok := c.hm.ClusterQueues[cq.Name]
 	if !ok {
 		return
 	}
+	cqScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindClusterQueue, "", cq.Name)
+	c.removeClusterQueueWorkloadsInFlightLocked(cqImpl)
+	c.deleteScopeLabelsLocked(cqScope)
 	c.hm.DeleteClusterQueue(cq.Name)
 	metrics.ClearCacheMetrics(cq.Name)
+	c.clearScopeMetricsLocked(cqScope)
+	c.pruneStaleInFlightMetricsLocked()
 }
 
 func (c *Cache) AddOrUpdateCohort(apiCohort *kueuealpha.Cohort) error {
@@ -442,7 +456,13 @@ func (c *Cache) AddOrUpdateCohort(apiCohort *kueuealpha.Cohort) error {
 	cohort := c.hm.Cohorts[apiCohort.Name]
 	oldParent := cohort.Parent()
 	c.hm.UpdateCohortEdge(apiCohort.Name, apiCohort.Spec.Parent)
-	return cohort.updateCohort(c.hm.CycleChecker, apiCohort, oldParent)
+	err := cohort.updateCohort(c.hm.CycleChecker, apiCohort, oldParent)
+	c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", apiCohort.Name), apiCohort.Labels)
+	if oldParent != cohort.Parent() {
+		c.resyncAllWorkloadsInFlightLocked()
+	}
+	c.pruneStaleInFlightMetricsLocked()
+	return err
 }
 
 func (c *Cache) DeleteCohort(cohortName string) {
@@ -456,11 +476,19 @@ func (c *Cache) DeleteCohort(cohortName string) {
 	if cohort, ok := c.hm.Cohorts[cohortName]; ok {
 		updateCohortResourceNode(cohort)
 	}
+	cohortScope := walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindCohort, "", cohortName)
+	c.deleteScopeLabelsLocked(cohortScope)
+	c.resyncAllWorkloadsInFlightLocked()
+	if _, stillExists := c.hm.Cohorts[cohortName]; !stillExists {
+		c.clearScopeMetricsLocked(cohortScope)
+	}
+	c.pruneStaleInFlightMetricsLocked()
 }
 
 func (c *Cache) AddLocalQueue(q *kueue.LocalQueue) error {
 	c.Lock()
 	defer c.Unlock()
+	c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, q.Namespace, q.Name), q.Labels)
 	cq, ok := c.hm.ClusterQueues[string(q.Spec.ClusterQueue)]
 	if !ok {
 		return nil
@@ -471,28 +499,38 @@ func (c *Cache) AddLocalQueue(q *kueue.LocalQueue) error {
 func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 	c.Lock()
 	defer c.Unlock()
+	c.deleteScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, q.Namespace, q.Name))
 	cq, ok := c.hm.ClusterQueues[string(q.Spec.ClusterQueue)]
-	if !ok {
-		return
+	if ok {
+		cq.deleteLocalQueue(q)
 	}
-	cq.deleteLocalQueue(q)
+	c.pruneStaleInFlightMetricsLocked()
 }
 
 func (c *Cache) UpdateLocalQueue(oldQ, newQ *kueue.LocalQueue) error {
 	if oldQ.Spec.ClusterQueue == newQ.Spec.ClusterQueue {
+		if features.InFlightResourceTimeQuotasEnabled() {
+			c.Lock()
+			c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, newQ.Namespace, newQ.Name), newQ.Labels)
+			c.pruneStaleInFlightMetricsLocked()
+			c.Unlock()
+		}
 		return nil
 	}
 	c.Lock()
 	defer c.Unlock()
+	c.setScopeLabelsLocked(walltime.NewInFlightScopeKey(kueuealpha.PolicyTargetKindLocalQueue, newQ.Namespace, newQ.Name), newQ.Labels)
 	cq, ok := c.hm.ClusterQueues[string(oldQ.Spec.ClusterQueue)]
 	if ok {
 		cq.deleteLocalQueue(oldQ)
 	}
 	cq, ok = c.hm.ClusterQueues[string(newQ.Spec.ClusterQueue)]
+	var err error
 	if ok {
-		return cq.addLocalQueue(newQ)
+		err = cq.addLocalQueue(newQ)
 	}
-	return nil
+	c.pruneStaleInFlightMetricsLocked()
+	return err
 }
 
 func (c *Cache) AddOrUpdateWorkload(w *kueue.Workload) bool {
@@ -503,24 +541,32 @@ func (c *Cache) AddOrUpdateWorkload(w *kueue.Workload) bool {
 
 func (c *Cache) addOrUpdateWorkload(w *kueue.Workload) bool {
 	if !workload.HasQuotaReservation(w) {
+		c.removeWorkloadFromInFlightLocked(w)
 		return false
 	}
 
 	clusterQueue, ok := c.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
 	if !ok {
+		c.removeWorkloadFromInFlightLocked(w)
 		return false
 	}
 
 	c.cleanupAssumedState(w)
 
 	if _, exist := clusterQueue.Workloads[workload.Key(w)]; exist {
+		c.removeWorkloadFromInFlightFromCQLocked(clusterQueue, w)
 		clusterQueue.deleteWorkload(w)
 	}
 
 	if c.podsReadyTracking {
 		c.podsReadyCond.Broadcast()
 	}
-	return clusterQueue.addWorkload(w) == nil
+	if err := clusterQueue.addWorkload(w); err != nil {
+		c.removeWorkloadFromInFlightLocked(w)
+		return false
+	}
+	c.syncWorkloadInFlightLocked(w, clusterQueue)
+	return true
 }
 
 func (c *Cache) UpdateWorkload(oldWl, newWl *kueue.Workload) error {
@@ -531,21 +577,31 @@ func (c *Cache) UpdateWorkload(oldWl, newWl *kueue.Workload) error {
 		if !ok {
 			return errors.New("old ClusterQueue doesn't exist")
 		}
+		c.removeWorkloadFromInFlightFromCQLocked(cq, oldWl)
 		cq.deleteWorkload(oldWl)
+	} else {
+		c.removeWorkloadFromInFlightLocked(oldWl)
 	}
 	c.cleanupAssumedState(oldWl)
 
 	if !workload.HasQuotaReservation(newWl) {
+		c.removeWorkloadFromInFlightLocked(newWl)
 		return nil
 	}
 	cq, ok := c.hm.ClusterQueues[string(newWl.Status.Admission.ClusterQueue)]
 	if !ok {
+		c.removeWorkloadFromInFlightLocked(newWl)
 		return errors.New("new ClusterQueue doesn't exist")
 	}
 	if c.podsReadyTracking {
 		c.podsReadyCond.Broadcast()
 	}
-	return cq.addWorkload(newWl)
+	if err := cq.addWorkload(newWl); err != nil {
+		c.removeWorkloadFromInFlightLocked(newWl)
+		return err
+	}
+	c.syncWorkloadInFlightLocked(newWl, cq)
+	return nil
 }
 
 func (c *Cache) DeleteWorkload(w *kueue.Workload) error {
@@ -554,10 +610,12 @@ func (c *Cache) DeleteWorkload(w *kueue.Workload) error {
 
 	cq := c.clusterQueueForWorkload(w)
 	if cq == nil {
+		c.removeWorkloadFromInFlightLocked(w)
 		return ErrCqNotFound
 	}
 
 	c.cleanupAssumedState(w)
+	c.removeWorkloadFromInFlightFromCQLocked(cq, w)
 
 	cq.deleteWorkload(w)
 	if c.podsReadyTracking {
@@ -605,6 +663,7 @@ func (c *Cache) AssumeWorkload(w *kueue.Workload) error {
 		return err
 	}
 	c.assumedWorkloads[k] = string(w.Status.Admission.ClusterQueue)
+	c.syncWorkloadInFlightLocked(w, cq)
 	return nil
 }
 
@@ -618,13 +677,16 @@ func (c *Cache) ForgetWorkload(w *kueue.Workload) error {
 	c.cleanupAssumedState(w)
 
 	if !workload.HasQuotaReservation(w) {
+		c.removeWorkloadFromInFlightLocked(w)
 		return errWorkloadNotAdmitted
 	}
 
 	cq, ok := c.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
 	if !ok {
+		c.removeWorkloadFromInFlightLocked(w)
 		return ErrCqNotFound
 	}
+	c.removeWorkloadFromInFlightFromCQLocked(cq, w)
 	cq.deleteWorkload(w)
 	if c.podsReadyTracking {
 		c.podsReadyCond.Broadcast()
@@ -791,6 +853,7 @@ func (c *Cache) cleanupAssumedState(w *kueue.Workload) {
 		// one, then we should also clean up the assumed one.
 		if workload.HasQuotaReservation(w) && assumedCQName != string(w.Status.Admission.ClusterQueue) {
 			if assumedCQ, exist := c.hm.ClusterQueues[assumedCQName]; exist {
+				c.removeWorkloadFromInFlightFromCQLocked(assumedCQ, w)
 				assumedCQ.deleteWorkload(w)
 			}
 		}
