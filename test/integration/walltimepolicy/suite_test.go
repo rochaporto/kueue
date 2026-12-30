@@ -69,7 +69,9 @@ var (
 
 func TestAPIs(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
-	ginkgo.RunSpecs(t, "WalltimePolicy Suite")
+	if !ginkgo.RunSpecs(t, "WalltimePolicy Suite") {
+		t.Fatal("WalltimePolicy Suite failed")
+	}
 }
 
 var _ = ginkgo.BeforeSuite(func() {
