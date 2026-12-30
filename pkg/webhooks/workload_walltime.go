@@ -31,9 +31,12 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/features"
+	hierarchywalltime "sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
@@ -50,6 +53,7 @@ const (
 	walltimeMetricReasonDefaultTime     = "DefaultTime"
 	walltimeMetricReasonPolicyViolation = "PolicyViolation"
 	walltimeMetricReasonAuditFinding    = "AuditFinding"
+	walltimeMetricReasonInFlightLimit   = "InFlightLimit"
 
 	walltimeUnknownPolicyName = "unknown"
 
@@ -58,6 +62,12 @@ const (
 	// warning and decision metric across separate mutating/validating admission calls.
 	walltimeDefaultedAnnotation = "kueue.x-k8s.io/walltime-defaulted"
 )
+
+type inFlightPolicyResolver interface {
+	ResolveInFlightPolicies(ctx context.Context, namespace, queueName, priorityClassName string) ([]hierarchywalltime.ScopedInFlightPolicy, []hierarchywalltime.PolicyConflict, error)
+}
+
+var _ inFlightPolicyResolver = (*hierarchywalltime.Resolver)(nil)
 
 // defaultWorkloadWalltime translates user-provided walltime labels and injects
 // policy DefaultTime into Workload.spec.maximumExecutionTimeSeconds when in
@@ -160,10 +170,26 @@ func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueu
 		}
 	}
 
-	recordWalltimePolicyDecisions(res)
-	warnings := collectWalltimeWarnings(res)
+	inFlightWarnings, inFlightErrs, inFlightRecorded, inFlightErr := w.validateWorkloadInFlightWalltime(ctx, wl, len(res.Violations) > 0)
+	if inFlightErr != nil {
+		return nil, nil, inFlightErr
+	}
 
-	if isAuditResult(res) {
+	// If spec.maximumExecutionTimeSeconds is nil and rejected by an Enforce inFlightLimit
+	// policy, defaulting did not occur; suppress any projected DefaultTime decision/warning
+	// from Evaluate while preserving real violations and audit findings.
+	if wl.Spec.MaximumExecutionTimeSeconds == nil && len(inFlightErrs) > 0 {
+		res.DefaultedWalltimeSeconds = nil
+		if res.DecisionOutcome == walltimeutil.DecisionOutcomeDefaulted {
+			res.DecisionOutcome = walltimeutil.DecisionOutcomeAllow
+		}
+		res.Warnings = filterAuditWarningsOnly(res.Warnings)
+	}
+
+	recordWalltimePolicyDecisions(res, inFlightRecorded)
+	warnings := collectWalltimeWarnings(res, inFlightWarnings)
+
+	if isAuditResult(res) && len(inFlightErrs) == 0 {
 		return warnings, nil, nil
 	}
 
@@ -171,11 +197,150 @@ func (w *WorkloadWebhook) evaluateWorkloadWalltime(ctx context.Context, wl *kueu
 	for _, v := range res.Violations {
 		allErrs = append(allErrs, violationToFieldError(v))
 	}
+	allErrs = append(allErrs, inFlightErrs...)
 	if len(allErrs) == 0 && res.DecisionOutcome == walltimeutil.DecisionOutcomeDeny {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec"), "denied by walltime policy"))
 	}
 
 	return warnings, allErrs, nil
+}
+
+func (w *WorkloadWebhook) validateWorkloadInFlightWalltime(
+	ctx context.Context,
+	wl *kueue.Workload,
+	hasExistingViolations bool,
+) (admission.Warnings, field.ErrorList, bool, error) {
+	if !features.InFlightResourceTimeQuotasEnabled() || wl.Spec.MaximumExecutionTimeSeconds != nil {
+		return nil, nil, false, nil
+	}
+
+	resolver, ok := w.walltimeEvaluator.(inFlightPolicyResolver)
+	if !ok || resolver == nil {
+		return nil, nil, false, nil
+	}
+
+	scopedPolicies, conflicts, err := resolver.ResolveInFlightPolicies(
+		ctx,
+		wl.Namespace,
+		workloadQueueNameForWalltime(wl),
+		workloadPriorityClassNameForWalltime(wl),
+	)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("resolving in-flight walltime policies: %w", err)
+	}
+
+	var (
+		enforcing []hierarchywalltime.ScopedInFlightPolicy
+		warnings  admission.Warnings
+		allErrs   field.ErrorList
+		recorded  bool
+	)
+
+	for _, p := range scopedPolicies {
+		if len(p.Limits) == 0 {
+			continue
+		}
+		policyName := nonEmptyOrDefault(p.PolicyName, walltimeUnknownPolicyName)
+		switch p.EffectiveEnforcementMode() {
+		case kueuealpha.EnforcementModeEnforce:
+			enforcing = append(enforcing, p)
+			metrics.ReportWalltimePolicyDecision(
+				policyName,
+				walltimeutil.EnforcementModeEnforce,
+				walltimeMetricActionReject,
+				walltimeMetricReasonInFlightLimit,
+			)
+			recorded = true
+		case kueuealpha.EnforcementModeAudit:
+			metrics.ReportWalltimePolicyDecision(
+				policyName,
+				walltimeutil.EnforcementModeAudit,
+				walltimeMetricActionReject,
+				walltimeMetricReasonInFlightLimit,
+			)
+			recorded = true
+			scopeDesc := formatInFlightPolicyScope(p.Scope)
+			if scopeDesc != "" {
+				warnings = append(warnings, fmt.Sprintf(
+					"[Audit] spec.maximumExecutionTimeSeconds is not set; governing WalltimePolicy %q (%s) configures inFlightLimit and would reject an unbounded workload under Enforce mode",
+					policyName,
+					scopeDesc,
+				))
+			} else {
+				warnings = append(warnings, fmt.Sprintf(
+					"[Audit] spec.maximumExecutionTimeSeconds is not set; governing WalltimePolicy %q configures inFlightLimit and would reject an unbounded workload under Enforce mode",
+					policyName,
+				))
+			}
+		}
+	}
+
+	if len(enforcing) > 0 {
+		allErrs = append(allErrs, field.Required(
+			field.NewPath("spec", "maximumExecutionTimeSeconds"),
+			formatEnforcedInFlightLimitError(enforcing),
+		))
+	}
+
+	if !hasExistingViolations {
+		for _, c := range conflicts {
+			if c.EffectiveEnforcementMode() == kueuealpha.EnforcementModeEnforce {
+				policyLabel := nonEmptyOrDefault(strings.Join(c.PolicyNames, ","), walltimeUnknownPolicyName)
+				metrics.ReportWalltimePolicyDecision(
+					policyLabel,
+					walltimeutil.EnforcementModeEnforce,
+					walltimeMetricActionConflict,
+					controllerconsts.PolicyConflictCondition,
+				)
+				recorded = true
+				allErrs = append(allErrs, field.Forbidden(field.NewPath("spec"), c.Message()))
+			}
+		}
+	}
+
+	return warnings, allErrs, recorded, nil
+}
+
+func formatInFlightPolicyScope(scope hierarchywalltime.InFlightScopeKey) string {
+	if scope.Kind != "" && scope.ScopeName() != "" {
+		return fmt.Sprintf("%s %q", scope.Kind, scope.ScopeName())
+	}
+	if scope.Kind != "" {
+		return string(scope.Kind)
+	}
+	return scope.ScopeName()
+}
+
+func formatEnforcedInFlightLimitError(policies []hierarchywalltime.ScopedInFlightPolicy) string {
+	refs := make([]string, 0, len(policies))
+	for _, p := range policies {
+		policyName := nonEmptyOrDefault(p.PolicyName, walltimeUnknownPolicyName)
+		if scope := formatInFlightPolicyScope(p.Scope); scope != "" {
+			refs = append(refs, fmt.Sprintf("%q (%s)", policyName, scope))
+		} else {
+			refs = append(refs, fmt.Sprintf("%q", policyName))
+		}
+	}
+	if len(refs) == 1 {
+		return fmt.Sprintf(
+			"must be set because governing WalltimePolicy %s enforces inFlightLimit; set spec.maximumExecutionTimeSeconds (or a walltime label) or ensure policy duration.defaultSeconds defaulting is applied",
+			refs[0],
+		)
+	}
+	return fmt.Sprintf(
+		"must be set because governing WalltimePolicies %s enforce inFlightLimit; set spec.maximumExecutionTimeSeconds (or a walltime label) or ensure policy duration.defaultSeconds defaulting is applied",
+		strings.Join(refs, ", "),
+	)
+}
+
+func filterAuditWarningsOnly(warnings []string) []string {
+	var filtered []string
+	for _, w := range warnings {
+		if strings.HasPrefix(strings.TrimSpace(w), "[Audit]") {
+			filtered = append(filtered, w)
+		}
+	}
+	return filtered
 }
 
 func isPolicyDefaultedWorkload(wl *kueue.Workload, labelSeconds *int32) bool {
@@ -222,19 +387,21 @@ func buildWalltimeInput(wl *kueue.Workload, labelSeconds *int32) walltimeutil.Wo
 func buildWalltimeInputWithRequested(wl *kueue.Workload, requested *int32) walltimeutil.WorkloadInput {
 	totalResources, maxGrace := aggregatePodSetsWalltimeAttributes(wl.Spec.PodSets)
 
-	queueName := wl.Spec.QueueName
-	if queueName == "" {
-		queueName = wl.GetLabels()[controllerconsts.QueueLabel]
-	}
-
 	return walltimeutil.WorkloadInput{
 		Namespace:                  wl.Namespace,
-		QueueName:                  queueName,
+		QueueName:                  workloadQueueNameForWalltime(wl),
 		PriorityClassName:          workloadPriorityClassNameForWalltime(wl),
 		RequestedWalltimeSeconds:   requested,
 		MaxTerminationGraceSeconds: maxGrace,
 		TotalResources:             totalResources,
 	}
+}
+
+func workloadQueueNameForWalltime(wl *kueue.Workload) string {
+	if wl.Spec.QueueName != "" {
+		return wl.Spec.QueueName
+	}
+	return wl.GetLabels()[controllerconsts.QueueLabel]
 }
 
 func workloadPriorityClassNameForWalltime(wl *kueue.Workload) string {
@@ -368,7 +535,7 @@ func isAuditResult(res walltimeutil.EvaluationResult) bool {
 	return res.EnforcementMode == "" && res.DecisionOutcome == "" && len(res.AuditFindings) > 0
 }
 
-func recordWalltimePolicyDecisions(res walltimeutil.EvaluationResult) {
+func recordWalltimePolicyDecisions(res walltimeutil.EvaluationResult, externalRecorded bool) {
 	audit := isAuditResult(res)
 	mode := res.EnforcementMode
 	if mode == "" {
@@ -411,7 +578,7 @@ func recordWalltimePolicyDecisions(res walltimeutil.EvaluationResult) {
 		}
 	}
 
-	if !recorded {
+	if !recorded && !externalRecorded {
 		if audit {
 			metrics.ReportWalltimePolicyDecision(walltimeUnknownPolicyName, walltimeutil.EnforcementModeAudit, walltimeMetricActionAudit, walltimeMetricReasonAuditFinding)
 		} else if res.DecisionOutcome == walltimeutil.DecisionOutcomeDeny {
@@ -420,7 +587,7 @@ func recordWalltimePolicyDecisions(res walltimeutil.EvaluationResult) {
 	}
 }
 
-func collectWalltimeWarnings(res walltimeutil.EvaluationResult) admission.Warnings {
+func collectWalltimeWarnings(res walltimeutil.EvaluationResult, extraWarnings admission.Warnings) admission.Warnings {
 	var warnings admission.Warnings
 	seen := sets.New[string]()
 	addWarning := func(msg string) {
@@ -457,6 +624,10 @@ func collectWalltimeWarnings(res walltimeutil.EvaluationResult) admission.Warnin
 			continue
 		}
 		addWarning(formatAuditWarning(f.Message, f.PolicyName, f.Action, f.Reason))
+	}
+
+	for _, w := range extraWarnings {
+		addWarning(w)
 	}
 
 	if audit && len(warnings) == 0 {
