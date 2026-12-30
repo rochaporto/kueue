@@ -217,7 +217,7 @@ func attachTierPolicy(
 	dst **kueuealpha.WalltimePolicy,
 	conflicts *[]PolicyConflict,
 ) error {
-	matched, conflict, err := MatchPolicies(policies, kind, namespace, name, labels)
+	matched, conflict, err := matchPolicies(policies, kind, namespace, name, labels)
 	if err != nil {
 		return err
 	}

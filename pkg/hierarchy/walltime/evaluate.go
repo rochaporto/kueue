@@ -55,17 +55,10 @@ const (
 	// ReasonPolicyConflict is the reason emitted when overlapping WalltimePolicies match the same target.
 	ReasonPolicyConflict = constants.PolicyConflictCondition
 
-	// FieldDuration identifies duration ceiling violations.
-	FieldDuration = "duration"
-
-	// FieldGracePeriod identifies terminationGracePeriodSeconds validating ceiling violations.
-	FieldGracePeriod = "duration.gracePeriodSeconds"
-
-	// FieldMaxPerJob identifies per-job resource-time ceiling violations.
-	FieldMaxPerJob = "maxPerJob"
-
-	// FieldPolicyConflict identifies overlapping policy conflict violations.
-	FieldPolicyConflict = "policy"
+	fieldDuration       = "duration"
+	fieldGracePeriod    = "duration.gracePeriodSeconds"
+	fieldMaxPerJob      = "maxPerJob"
+	fieldPolicyConflict = "policy"
 )
 
 // EvaluateWorkload purely evaluates input against an EffectivePolicy using KEP 1A
@@ -114,7 +107,7 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 		for _, c := range enforceConflicts {
 			res.Violations = append(res.Violations, utilwalltime.Violation{
 				PolicyName: strings.Join(c.PolicyNames, ","),
-				Field:      FieldPolicyConflict,
+				Field:      fieldPolicyConflict,
 				Reason:     ReasonPolicyConflict,
 				Message:    c.Message(),
 			})
@@ -166,7 +159,7 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 	if enforceLayer.maxSeconds != nil && enforceWalltime != nil && *enforceWalltime > enforceLayer.maxSeconds.Seconds {
 		res.Violations = append(res.Violations, utilwalltime.Violation{
 			PolicyName: enforceLayer.maxSeconds.Source.PolicyName,
-			Field:      FieldDuration,
+			Field:      fieldDuration,
 			Reason:     ReasonMaxWall,
 			Message:    formatMaxWallViolation(*enforceWalltime, *enforceLayer.maxSeconds),
 		})
@@ -195,7 +188,7 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 		*input.MaxTerminationGraceSeconds > int64(enforceLayer.gracePeriodSeconds.Seconds) {
 		res.Violations = append(res.Violations, utilwalltime.Violation{
 			PolicyName: enforceLayer.gracePeriodSeconds.Source.PolicyName,
-			Field:      FieldGracePeriod,
+			Field:      fieldGracePeriod,
 			Reason:     ReasonGracePeriod,
 			Message: fmt.Sprintf("terminationGracePeriodSeconds %ds exceeds effective gracePeriod %s (%ds) (%s policy %s)",
 				*input.MaxTerminationGraceSeconds,
@@ -235,7 +228,7 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 		if enforceWalltime == nil {
 			res.Violations = append(res.Violations, utilwalltime.Violation{
 				PolicyName: lim.Source.PolicyName,
-				Field:      FieldMaxPerJob,
+				Field:      fieldMaxPerJob,
 				Reason:     ReasonMaxTRESMinsPerJob,
 				Message: fmt.Sprintf("unbounded walltime cannot satisfy maxPerJob limit %ds for resource %s (%s policy %s)",
 					lim.LimitSeconds, lim.Resource, lim.Source.TargetKind, lim.Source.PolicyName),
@@ -248,7 +241,7 @@ func EvaluateWorkload(effective EffectivePolicy, input utilwalltime.WorkloadInpu
 		if exceeded, consumed := exceedsResourceTimeLimit(qty, int64(*enforceWalltime), lim.LimitSeconds); exceeded {
 			res.Violations = append(res.Violations, utilwalltime.Violation{
 				PolicyName: lim.Source.PolicyName,
-				Field:      FieldMaxPerJob,
+				Field:      fieldMaxPerJob,
 				Reason:     ReasonMaxTRESMinsPerJob,
 				Message: fmt.Sprintf("requested %s resource-time %ss exceeds effective maxPerJob %ds (%s policy %s)",
 					lim.Resource, consumed, lim.LimitSeconds, lim.Source.TargetKind, lim.Source.PolicyName),

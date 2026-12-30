@@ -171,10 +171,10 @@ func matchesTargetSelector(
 	return selector.Matches(labels.Set(targetLabels)), nil
 }
 
-// MatchPolicies evaluates all policies against a target object, returning the
+// matchPolicies evaluates all policies against a target object, returning the
 // matched policies (sorted by policy name) and a non-nil PolicyConflict when
 // two or more policies match the same target.
-func MatchPolicies(
+func matchPolicies(
 	policies []kueuealpha.WalltimePolicy,
 	targetKind kueuealpha.PolicyTargetKind,
 	targetNamespace, targetName string,
@@ -231,6 +231,6 @@ func DetectTargetConflicts(
 	targetNamespace, targetName string,
 	targetLabels map[string]string,
 ) (*PolicyConflict, error) {
-	_, conflict, err := MatchPolicies(policies, targetKind, targetNamespace, targetName, targetLabels)
+	_, conflict, err := matchPolicies(policies, targetKind, targetNamespace, targetName, targetLabels)
 	return conflict, err
 }

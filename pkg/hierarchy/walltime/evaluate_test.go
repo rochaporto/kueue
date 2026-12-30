@@ -162,8 +162,8 @@ func TestEvaluateWorkloadMaxWallBoundariesAndOverPartQOS(t *testing.T) {
 					t.Errorf("DecisionOutcome = %q; want %q", res.DecisionOutcome, utilwalltime.DecisionOutcomeDeny)
 				}
 				v := res.Violations[0]
-				if v.PolicyName != tc.wantPolicy || v.Reason != ReasonMaxWall || v.Field != FieldDuration {
-					t.Errorf("Violation = %+v; want policy=%q reason=%q field=%q", v, tc.wantPolicy, ReasonMaxWall, FieldDuration)
+				if v.PolicyName != tc.wantPolicy || v.Reason != ReasonMaxWall || v.Field != fieldDuration {
+					t.Errorf("Violation = %+v; want policy=%q reason=%q field=%q", v, tc.wantPolicy, ReasonMaxWall, fieldDuration)
 				}
 				if tc.wantHintSub != "" && !strings.Contains(v.Message, tc.wantHintSub) {
 					t.Errorf("Violation.Message = %q; want substring %q", v.Message, tc.wantHintSub)
@@ -234,7 +234,7 @@ func TestEvaluateWorkloadGracePeriodValidatingOnly(t *testing.T) {
 			}
 			if tc.wantDeny {
 				v := res.Violations[0]
-				if v.Reason != ReasonGracePeriod || v.Field != FieldGracePeriod || v.PolicyName != "grace-policy" {
+				if v.Reason != ReasonGracePeriod || v.Field != fieldGracePeriod || v.PolicyName != "grace-policy" {
 					t.Errorf("Violation = %+v; want gracePeriod violation from grace-policy", v)
 				}
 			}
@@ -344,8 +344,8 @@ func TestEvaluateWorkloadMaxPerJob(t *testing.T) {
 					t.Fatalf("len(Violations) = %d (%+v); want %d", len(res.Violations), res.Violations, tc.wantViolations)
 				}
 				for _, v := range res.Violations {
-					if v.Reason != ReasonMaxTRESMinsPerJob || v.Field != FieldMaxPerJob {
-						t.Errorf("Violation = %+v; want Reason=%q Field=%q", v, ReasonMaxTRESMinsPerJob, FieldMaxPerJob)
+					if v.Reason != ReasonMaxTRESMinsPerJob || v.Field != fieldMaxPerJob {
+						t.Errorf("Violation = %+v; want Reason=%q Field=%q", v, ReasonMaxTRESMinsPerJob, fieldMaxPerJob)
 					}
 				}
 				if tc.wantViolations == 2 {
