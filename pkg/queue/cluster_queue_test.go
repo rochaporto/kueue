@@ -602,6 +602,21 @@ func TestBestEffortFIFORequeueIfNotPresent(t *testing.T) {
 			},
 			wantInadmissible: false,
 		},
+		"in-flight walltime limit without pending flavors": {
+			reason:           RequeueReasonInFlightWalltimeLimit,
+			wantInadmissible: true,
+		},
+		"in-flight walltime limit with pending flavors": {
+			reason: RequeueReasonInFlightWalltimeLimit,
+			lastAssignment: &workload.AssignmentClusterQueueState{
+				LastTriedFlavorIdx: []map[corev1.ResourceName]int{
+					{
+						corev1.ResourceCPU: 0,
+					},
+				},
+			},
+			wantInadmissible: true,
+		},
 	}
 
 	for name, tc := range tests {
@@ -877,6 +892,9 @@ func TestStrictFIFORequeueIfNotPresent(t *testing.T) {
 		RequeueReasonGeneric: {
 			wantInadmissible: false,
 		},
+		RequeueReasonInFlightWalltimeLimit: {
+			wantInadmissible: false,
+		},
 	}
 
 	for reason, test := range tests {
@@ -903,5 +921,54 @@ func TestStrictFIFORequeueIfNotPresent(t *testing.T) {
 				t.Error("Re-queued a workload that was already present")
 			}
 		})
+	}
+}
+
+func TestBestEffortFIFORequeueIfNotPresent_InFlightWalltimeLimit(t *testing.T) {
+	cq, err := newClusterQueue(
+		&kueue.ClusterQueue{
+			Spec: kueue.ClusterQueueSpec{
+				QueueingStrategy: kueue.BestEffortFIFO,
+			},
+		},
+		workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
+	)
+	if err != nil {
+		t.Fatalf("newClusterQueue: %v", err)
+	}
+
+	longWl := utiltesting.MakeWorkload("long-wl", defaultNamespace).Priority(highPriority).Obj()
+	shortWl := utiltesting.MakeWorkload("short-wl", defaultNamespace).Priority(lowPriority).Obj()
+
+	longInfo := workload.NewInfo(longWl)
+	longInfo.ClusterQueue = "cq"
+	cq.PushOrUpdate(longInfo)
+	cq.PushOrUpdate(workload.NewInfo(shortWl))
+
+	popped := cq.Pop()
+	if popped == nil || popped.Obj.Name != "long-wl" {
+		t.Fatalf("first Pop() = %v, want long-wl", popped)
+	}
+
+	if ok := cq.RequeueIfNotPresent(popped, RequeueReasonInFlightWalltimeLimit); !ok {
+		t.Fatalf("RequeueIfNotPresent(RequeueReasonInFlightWalltimeLimit) = false, want true")
+	}
+
+	gotInadmissible, exists := cq.inadmissibleWorkloads[workload.Key(longWl)]
+	if !exists {
+		t.Fatalf("expected long-wl in inadmissibleWorkloads")
+	}
+	if gotInadmissible.ClusterQueue != "cq" {
+		t.Errorf("inadmissible workload metadata ClusterQueue = %q, want %q", gotInadmissible.ClusterQueue, "cq")
+	}
+	// Duplicate requeue is rejected while already inadmissible.
+	if ok := cq.RequeueIfNotPresent(popped, RequeueReasonInFlightWalltimeLimit); ok {
+		t.Errorf("duplicate RequeueIfNotPresent returned true, want false")
+	}
+
+	// BestEffortFIFO allows shorter/lower-priority workload behind it to pop immediately.
+	next := cq.Pop()
+	if next == nil || next.Obj.Name != "short-wl" {
+		t.Fatalf("next Pop() = %v, want short-wl (BestEffortFIFO bypass)", next)
 	}
 }

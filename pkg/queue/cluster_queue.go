@@ -44,6 +44,7 @@ const (
 	RequeueReasonNamespaceMismatch     RequeueReason = "NamespaceMismatch"
 	RequeueReasonGeneric               RequeueReason = ""
 	RequeueReasonPendingPreemption     RequeueReason = "PendingPreemption"
+	RequeueReasonInFlightWalltimeLimit RequeueReason = "InFlightWalltimeLimit"
 )
 
 var (
@@ -90,7 +91,14 @@ func workloadKey(i *workload.Info) string {
 }
 
 func newClusterQueue(cq *kueue.ClusterQueue, wo workload.Ordering) (*ClusterQueue, error) {
-	cqImpl := newClusterQueueImpl(wo, realClock)
+	return newClusterQueueWithClock(cq, wo, realClock)
+}
+
+func newClusterQueueWithClock(cq *kueue.ClusterQueue, wo workload.Ordering, clk clock.Clock) (*ClusterQueue, error) {
+	if clk == nil {
+		clk = realClock
+	}
+	cqImpl := newClusterQueueImpl(wo, clk)
 	err := cqImpl.Update(cq)
 	if err != nil {
 		return nil, err
@@ -223,12 +231,16 @@ func (c *ClusterQueue) DeleteFromLocalQueue(q *LocalQueue) {
 // the workload will be pushed back to heap directly. Otherwise, the workload
 // will be put into the inadmissibleWorkloads.
 func (c *ClusterQueue) requeueIfNotPresent(wInfo *workload.Info, immediate bool) bool {
+	return c.requeueIfNotPresentImpl(wInfo, immediate, false)
+}
+
+func (c *ClusterQueue) requeueIfNotPresentImpl(wInfo *workload.Info, immediate bool, ignorePendingFlavors bool) bool {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	key := workload.Key(wInfo.Obj)
 	c.forgetInflightByKey(key)
 	if c.backoffWaitingTimeExpired(wInfo) &&
-		(immediate || c.queueInadmissibleCycle >= c.popCycle || wInfo.LastAssignment.PendingFlavors()) {
+		(immediate || c.queueInadmissibleCycle >= c.popCycle || (!ignorePendingFlavors && wInfo.LastAssignment.PendingFlavors())) {
 		// If the workload was inadmissible, move it back into the queue.
 		inadmissibleWl := c.inadmissibleWorkloads[key]
 		if inadmissibleWl != nil {
@@ -401,9 +413,13 @@ func (c *ClusterQueue) Active() bool {
 // Returns true if the workload was inserted.
 func (c *ClusterQueue) RequeueIfNotPresent(wInfo *workload.Info, reason RequeueReason) bool {
 	if c.queueingStrategy == kueue.StrictFIFO {
-		return c.requeueIfNotPresent(wInfo, reason != RequeueReasonNamespaceMismatch)
+		return c.requeueIfNotPresentImpl(wInfo, reason != RequeueReasonNamespaceMismatch, false)
 	}
-	return c.requeueIfNotPresent(wInfo, reason == RequeueReasonFailedAfterNomination || reason == RequeueReasonPendingPreemption)
+	return c.requeueIfNotPresentImpl(
+		wInfo,
+		reason == RequeueReasonFailedAfterNomination || reason == RequeueReasonPendingPreemption,
+		reason == RequeueReasonInFlightWalltimeLimit,
+	)
 }
 
 // queueOrderingFunc returns a function used by the clusterQueue heap algorithm
