@@ -227,4 +227,19 @@ func TestMaximumExecutionTimeSecondsAndReconcilerPropagation(t *testing.T) {
 	if gotWlMaxExec == nil || *gotWlMaxExec != 259200 {
 		t.Errorf("Workload.Spec.MaximumExecutionTimeSeconds = %v; want 259200", gotWlMaxExec)
 	}
+
+	// Verify a suspended job originally translated by Default (walltime=1h -> max-exec=3600)
+	// and later patched to walltime=2h derives 7200s from walltime rather than the stale max-exec.
+	translatedJob := makeBasicJob(map[string]string{
+		constants.QueueLabel:    "h100-training",
+		constants.WalltimeLabel: "1h",
+	})
+	translatedGJ := newWalltimeFakeJob(translatedJob)
+	if err := ApplyDefaultWalltime(context.Background(), translatedGJ, nil); err != nil {
+		t.Fatalf("ApplyDefaultWalltime() unexpected error: %v", err)
+	}
+	translatedJob.Labels[constants.WalltimeLabel] = "2h"
+	if gotUpdated := MaximumExecutionTimeSeconds(translatedGJ); gotUpdated == nil || *gotUpdated != 7200 {
+		t.Errorf("MaximumExecutionTimeSeconds() after walltime-only update = %v; want 7200", gotUpdated)
+	}
 }

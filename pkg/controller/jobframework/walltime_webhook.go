@@ -80,17 +80,40 @@ func ApplyDefaultWalltime(ctx context.Context, job GenericJob, eval walltimeutil
 	walltimeVal, hasWalltime := labels[constants.WalltimeLabel]
 	maxExecVal, hasMaxExec := labels[constants.MaxExecTimeSecondsLabel]
 
-	requestedSeconds, fromWalltime, err := walltimeutil.ResolveWalltimeLabelValues(walltimeVal, hasWalltime, maxExecVal, hasMaxExec)
-	if err != nil {
-		// Prevent a user-spoofed translation marker from masking a real dual-label
-		// conflict in ValidateWalltimeOnCreate. Overwriting to "" uses a JSON-patch
-		// replace rather than remove, so WithLosslessDefaulter preserves it.
-		if errors.Is(err, walltimeutil.ErrDualLabelConflict) {
+	var requestedSeconds *int32
+	var fromWalltime bool
+	if hasWalltime && hasMaxExec {
+		if !hasWebhookOwnedMaxExec(obj, maxExecVal) {
+			// Clear any inconsistent or spoofed translation marker before deferring
+			// the dual-label conflict to ValidateWalltimeOnCreate/Update.
 			clearAnnotationValue(obj, walltimeTranslatedAnnotation)
+			return nil
 		}
-		// Defer syntax and dual-label errors to ValidateWalltimeOnCreate so they
-		// surface as structured field.ErrorList admission denials.
-		return nil
+		wtSec, _, wtErr := walltimeutil.ResolveWalltimeLabelValues(walltimeVal, true, "", false)
+		if wtErr != nil {
+			// Defer invalid walltime syntax to validation without mutating the
+			// webhook-owned marker.
+			return nil
+		}
+		meSec, _, meErr := walltimeutil.ResolveWalltimeLabelValues("", false, maxExecVal, true)
+		if meErr == nil && wtSec != nil && meSec != nil && *wtSec == *meSec {
+			// Already consistently translated by the webhook (reinvocation or
+			// unchanged UPDATE): no-op and preserve the translation marker.
+			return nil
+		}
+		// max-exec-time-seconds is still webhook-owned while walltime changed
+		// (e.g. suspended job updated via kubectl apply/patch): re-translate
+		// using the new walltime value.
+		requestedSeconds = wtSec
+		fromWalltime = true
+	} else {
+		var err error
+		requestedSeconds, fromWalltime, err = walltimeutil.ResolveWalltimeLabelValues(walltimeVal, hasWalltime, maxExecVal, hasMaxExec)
+		if err != nil {
+			// Defer syntax errors to ValidateWalltimeOnCreate/Update so they
+			// surface as structured field.ErrorList admission denials.
+			return nil
+		}
 	}
 
 	if eval == nil {
@@ -147,7 +170,7 @@ func ValidateWalltimeOnCreate(ctx context.Context, job GenericJob, eval walltime
 	}
 
 	obj := job.Object()
-	requestedSeconds, hasWalltime, defaultedByWebhook, errList := resolveJobWalltimeLabels(obj, true)
+	requestedSeconds, hasWalltime, defaultedByWebhook, errList := resolveJobWalltimeLabels(obj, true, false)
 	if len(errList) > 0 || eval == nil {
 		return nil, errList
 	}
@@ -202,7 +225,11 @@ func ValidateWalltimeOnUpdate(ctx context.Context, oldJob, newJob GenericJob, ev
 		)...)
 	}
 
-	requestedSeconds, hasWalltime, _, labelErrs := resolveJobWalltimeLabels(newJob.Object(), true)
+	oldMaxExec := oldJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
+	newMaxExec := newJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
+	allowStaleWebhookOwned := hasWebhookOwnedMaxExec(oldJob.Object(), oldMaxExec) && oldMaxExec == newMaxExec
+
+	requestedSeconds, hasWalltime, _, labelErrs := resolveJobWalltimeLabels(newJob.Object(), true, allowStaleWebhookOwned)
 	allErrs = append(allErrs, labelErrs...)
 	if len(allErrs) > 0 || eval == nil {
 		return nil, allErrs
@@ -257,19 +284,27 @@ func setWalltimeMaxExecAndAnnotation(obj client.Object, seconds int32, annotatio
 	obj.SetAnnotations(anns)
 }
 
-func resolveJobWalltimeLabels(obj client.Object, allowTranslatedPair bool) (seconds *int32, hasWalltime bool, defaultedByWebhook bool, errs field.ErrorList) {
+func hasWebhookOwnedMaxExec(obj client.Object, maxExecVal string) bool {
+	anns := obj.GetAnnotations()
+	return anns != nil && anns[walltimeTranslatedAnnotation] != "" && anns[walltimeTranslatedAnnotation] == maxExecVal
+}
+
+func resolveJobWalltimeLabels(obj client.Object, allowTranslatedPair, allowStaleWebhookOwned bool) (seconds *int32, hasWalltime bool, defaultedByWebhook bool, errs field.ErrorList) {
 	labels := obj.GetLabels()
 	walltimeVal, hasWT := labels[constants.WalltimeLabel]
 	maxExecVal, hasME := labels[constants.MaxExecTimeSecondsLabel]
 
-	if hasWT && hasME && allowTranslatedPair {
-		anns := obj.GetAnnotations()
-		if anns != nil && anns[walltimeTranslatedAnnotation] != "" && anns[walltimeTranslatedAnnotation] == maxExecVal {
-			wtSec, _, wtErr := walltimeutil.ResolveWalltimeLabelValues(walltimeVal, true, "", false)
-			meSec, _, meErr := walltimeutil.ResolveWalltimeLabelValues("", false, maxExecVal, true)
-			if wtErr == nil && meErr == nil && wtSec != nil && meSec != nil && *wtSec == *meSec {
-				return wtSec, true, false, nil
+	if hasWT && hasME && allowTranslatedPair && hasWebhookOwnedMaxExec(obj, maxExecVal) {
+		wtSec, _, wtErr := walltimeutil.ResolveWalltimeLabelValues(walltimeVal, true, "", false)
+		meSec, _, meErr := walltimeutil.ResolveWalltimeLabelValues("", false, maxExecVal, true)
+		if wtErr == nil && meErr == nil && wtSec != nil && meSec != nil && *wtSec == *meSec {
+			return wtSec, true, false, nil
+		}
+		if allowStaleWebhookOwned {
+			if wtErr != nil {
+				return nil, true, false, field.ErrorList{field.Invalid(walltimeLabelPath, walltimeVal, wtErr.Error())}
 			}
+			return wtSec, true, false, nil
 		}
 	}
 

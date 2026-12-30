@@ -604,15 +604,26 @@ func TestValidateWalltimeOnCreateSyntaxAndDualLabelConflicts(t *testing.T) {
 			wantField:  "metadata.labels[kueue.x-k8s.io/walltime]",
 			wantSubstr: walltimeutil.ErrDualLabelConflict.Error(),
 		},
-		"spoofed translation annotation rejected after ApplyDefaultWalltime": {
+		"inconsistent spoofed translation annotation rejected after ApplyDefaultWalltime": {
 			labels: map[string]string{
 				constants.WalltimeLabel:           "1h",
-				constants.MaxExecTimeSecondsLabel: "3600",
+				constants.MaxExecTimeSecondsLabel: "7200",
 			},
 			annotations: map[string]string{
 				"kueue.x-k8s.io/walltime-translated": "3600",
 			},
 			runDefault: true,
+			wantField:  "metadata.labels[kueue.x-k8s.io/walltime]",
+			wantSubstr: walltimeutil.ErrDualLabelConflict.Error(),
+		},
+		"mismatched translation annotation on create rejected": {
+			labels: map[string]string{
+				constants.WalltimeLabel:           "1h",
+				constants.MaxExecTimeSecondsLabel: "7200",
+			},
+			annotations: map[string]string{
+				"kueue.x-k8s.io/walltime-translated": "7200",
+			},
 			wantField:  "metadata.labels[kueue.x-k8s.io/walltime]",
 			wantSubstr: walltimeutil.ErrDualLabelConflict.Error(),
 		},

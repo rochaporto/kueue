@@ -160,25 +160,30 @@ func QueueNameForObject(object client.Object) string {
 
 func MaximumExecutionTimeSeconds(job GenericJob) *int32 {
 	labels := job.Object().GetLabels()
-	if strVal, found := labels[constants.MaxExecTimeSecondsLabel]; found {
-		v, err := strconv.ParseInt(strVal, 10, 32)
-		if err != nil || v <= 0 {
-			return nil
-		}
-		return ptr.To(int32(v))
-	}
+	maxExecVal, hasMaxExec := labels[constants.MaxExecTimeSecondsLabel]
 
 	if features.Enabled(features.WalltimePolicy) {
-		if walltimeVal, found := labels[constants.WalltimeLabel]; found {
-			v, err := walltimeutil.ParseDuration(walltimeVal)
-			if err != nil {
-				return nil
+		if walltimeVal, hasWalltime := labels[constants.WalltimeLabel]; hasWalltime {
+			if !hasMaxExec || hasWebhookOwnedMaxExec(job.Object(), maxExecVal) {
+				v, err := walltimeutil.ParseDuration(walltimeVal)
+				if err != nil {
+					return nil
+				}
+				return ptr.To(v)
 			}
-			return ptr.To(v)
 		}
 	}
 
-	return nil
+	if !hasMaxExec {
+		return nil
+	}
+
+	v, err := strconv.ParseInt(maxExecVal, 10, 32)
+	if err != nil || v <= 0 {
+		return nil
+	}
+
+	return ptr.To(int32(v))
 }
 
 func workloadPriorityClassName(job GenericJob) string {
