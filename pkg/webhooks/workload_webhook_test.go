@@ -27,9 +27,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
 	testingutil "sigs.k8s.io/kueue/pkg/util/testing"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 const (
@@ -401,4 +403,28 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetupWorkloadWebhookOptions(t *testing.T) {
+	// Compile-time check that SetupWorkloadWebhook accepts variadic WorkloadWebhookOption
+	// while remaining backward-compatible with SetupWorkloadWebhook(mgr).
+	var _ func(ctrl.Manager, ...WorkloadWebhookOption) error = SetupWorkloadWebhook
+	var _ func(ctrl.Manager) error = func(mgr ctrl.Manager) error {
+		return SetupWorkloadWebhook(mgr)
+	}
+
+	t.Run("default webhook has nil evaluator", func(t *testing.T) {
+		wh := NewWorkloadWebhook()
+		if wh.walltimeEvaluator != nil {
+			t.Errorf("NewWorkloadWebhook().walltimeEvaluator = %T; want nil", wh.walltimeEvaluator)
+		}
+	})
+
+	t.Run("WithWalltimeEvaluator wires evaluator and ignores nil options", func(t *testing.T) {
+		eval := walltimeutil.NoopEvaluator{}
+		wh := NewWorkloadWebhook(nil, WithWalltimeEvaluator(eval), nil)
+		if wh.walltimeEvaluator == nil {
+			t.Fatalf("NewWorkloadWebhook(WithWalltimeEvaluator(...)).walltimeEvaluator = nil; want non-nil")
+		}
+	})
 }
