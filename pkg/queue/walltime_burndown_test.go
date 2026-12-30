@@ -75,6 +75,17 @@ func markInadmissible(t *testing.T, mgr *Manager, wls ...*kueue.Workload) {
 	}
 }
 
+func setupSingleCQBurnDown(t *testing.T, wlName string, opts ...Option) (*Manager, *testingclock.FakeClock, *kueue.Workload) {
+	t.Helper()
+	fakeClock := testingclock.NewFakeClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+	cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
+	lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
+	wl := utiltesting.MakeWorkload(wlName, defaultNamespace).Queue("lq1").Obj()
+	mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl}, opts...)
+	markInadmissible(t, mgr, wl)
+	return mgr, fakeClock, wl
+}
+
 func setupBurnDownTestManager(
 	t *testing.T,
 	fakeClock *testingclock.FakeClock,
@@ -362,17 +373,7 @@ func TestWithInFlightMinRequeueInterval(t *testing.T) {
 }
 
 func TestScheduleInFlightBurnDown_ClampsToMinInterval(t *testing.T) {
-	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-	fakeClock := testingclock.NewFakeClock(base)
-
-	cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-	lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-	wl := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-
-	mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl})
-
-	// Requeue wl1 as inadmissible due to in-flight walltime limit via Pop -> RequeueWorkload.
-	markInadmissible(t, mgr, wl)
+	mgr, fakeClock, _ := setupSingleCQBurnDown(t, "wl1")
 	if diff := cmp.Diff(map[string][]string{"cq1": {"default/wl1"}}, mgr.DumpInadmissible()); diff != "" {
 		t.Fatalf("DumpInadmissible mismatch (-want,+got):\n%s", diff)
 	}
@@ -434,17 +435,8 @@ func TestScheduleInFlightBurnDown_ClampsToMinInterval(t *testing.T) {
 
 func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 	t.Run("earlier deadline replaces later deadline and fires once at 45s", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		wl := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl})
+		mgr, fakeClock, _ := setupSingleCQBurnDown(t, "wl1")
 		ctx := context.Background()
-
-		markInadmissible(t, mgr, wl)
 
 		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 120*time.Second)
 		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 45*time.Second)
@@ -485,16 +477,7 @@ func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 	})
 
 	t.Run("later deadline keeps earlier deadline", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		wl := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl})
-
-		markInadmissible(t, mgr, wl)
+		mgr, fakeClock, _ := setupSingleCQBurnDown(t, "wl1")
 
 		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 45*time.Second)
 		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", 120*time.Second)
@@ -510,15 +493,7 @@ func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 	})
 
 	t.Run("non-positive delta clamps to minRequeueInterval", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		wl := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl})
-		markInadmissible(t, mgr, wl)
+		mgr, fakeClock, _ := setupSingleCQBurnDown(t, "wl1")
 
 		mgr.ScheduleInFlightBurnDown("cq:cq1", "cq1", -15*time.Second)
 		fakeClock.Step(29 * time.Second)
@@ -617,15 +592,7 @@ func TestScheduleInFlightBurnDown_Coalescing(t *testing.T) {
 
 func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 	t.Run("explicit CancelInFlightBurnDown cancels timer early", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		wl := utiltesting.MakeWorkload("wl1", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{wl})
-		markInadmissible(t, mgr, wl)
+		mgr, fakeClock, _ := setupSingleCQBurnDown(t, "wl1")
 
 		mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
 		if !fakeClock.HasWaiters() {
@@ -1062,15 +1029,7 @@ func TestCancelInFlightBurnDown_EarlyOnCompletionAndEviction(t *testing.T) {
 	})
 
 	t.Run("DeleteWorkload of last inadmissible workload cancels orphaned timer", func(t *testing.T) {
-		base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-		fakeClock := testingclock.NewFakeClock(base)
-
-		cq := utiltesting.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltesting.MakeLocalQueue("lq1", defaultNamespace).ClusterQueue("cq1").Obj()
-		blockedWl := utiltesting.MakeWorkload("blocked-wl", defaultNamespace).Queue("lq1").Obj()
-
-		mgr, _, _ := setupBurnDownTestManager(t, fakeClock, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq}, []*kueue.Workload{blockedWl})
-		markInadmissible(t, mgr, blockedWl)
+		mgr, fakeClock, blockedWl := setupSingleCQBurnDown(t, "blocked-wl")
 		mgr.ScheduleInFlightBurnDown("lq:default/lq1", "cq1", 60*time.Second)
 
 		mgr.DeleteWorkload(blockedWl)
