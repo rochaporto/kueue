@@ -17,10 +17,14 @@ limitations under the License.
 package metrics
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"sigs.k8s.io/kueue/pkg/util/testing/metrics"
 )
@@ -172,4 +176,153 @@ func TestReportAndCleanupClusterQueuePreemptedNumber(t *testing.T) {
 	ClearClusterQueueMetrics("cluster_queue1")
 	expectFilteredMetricsCount(t, PreemptedWorkloadsTotal, 0, "preempting_cluster_queue", "cluster_queue1")
 	expectFilteredMetricsCount(t, EvictedWorkloadsTotal, 0, "cluster_queue", "cluster_queue1")
+}
+
+func TestRegisterWalltimeMetrics(t *testing.T) {
+	origRegistry := ctrlmetrics.Registry
+	reg := prometheus.NewRegistry()
+	ctrlmetrics.Registry = reg
+	t.Cleanup(func() {
+		ctrlmetrics.Registry = origRegistry
+		WorkloadWalltimeRemainingSeconds.Reset()
+		WalltimePolicyDecisionsTotal.Reset()
+	})
+	WorkloadWalltimeRemainingSeconds.Reset()
+	WalltimePolicyDecisionsTotal.Reset()
+
+	Register()
+
+	ReportWorkloadWalltimeRemaining("team-ml", "h100-training", "gpu-cq", "train-job-1", 1800*time.Second)
+	ReportWalltimePolicyDecision("standard-tenant-queues", "Enforce", "default", "DefaultTime")
+
+	expected := `
+# HELP kueue_walltime_policy_decisions_total The total number of walltime policy decisions tracking Audit and Enforce defaults, rejections, and PolicyConflict events, per 'policy', 'mode', 'action', and 'reason'
+# TYPE kueue_walltime_policy_decisions_total counter
+kueue_walltime_policy_decisions_total{action="default",mode="Enforce",policy="standard-tenant-queues",reason="DefaultTime"} 1
+# HELP kueue_workload_walltime_remaining_seconds The remaining walltime execution duration in seconds for an admitted workload, per 'namespace', 'localqueue', 'clusterqueue', and 'workload'
+# TYPE kueue_workload_walltime_remaining_seconds gauge
+kueue_workload_walltime_remaining_seconds{clusterqueue="gpu-cq",localqueue="h100-training",namespace="team-ml",workload="train-job-1"} 1800
+`
+	if err := testutil.GatherAndCompare(
+		reg,
+		strings.NewReader(expected),
+		"kueue_workload_walltime_remaining_seconds",
+		"kueue_walltime_policy_decisions_total",
+	); err != nil {
+		t.Fatalf("GatherAndCompare mismatch after Register: %v", err)
+	}
+
+	ClearWorkloadWalltimeRemaining("team-ml", "train-job-1")
+	ClearWalltimePolicyMetrics("standard-tenant-queues")
+
+	if err := testutil.GatherAndCompare(
+		reg,
+		strings.NewReader(""),
+		"kueue_workload_walltime_remaining_seconds",
+		"kueue_walltime_policy_decisions_total",
+	); err != nil {
+		t.Fatalf("GatherAndCompare mismatch after cleanup: %v", err)
+	}
+}
+
+func TestReportAndCleanupWorkloadWalltimeRemaining(t *testing.T) {
+	t.Cleanup(WorkloadWalltimeRemainingSeconds.Reset)
+	WorkloadWalltimeRemainingSeconds.Reset()
+
+	// Set initial remaining walltime and verify update overwrites in place.
+	ReportWorkloadWalltimeRemaining("ns1", "lq1", "cq1", "wl1", 3600*time.Second)
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns1", "lq1", "cq1", "wl1")); got != 3600 {
+		t.Errorf("got %v, want 3600", got)
+	}
+
+	ReportWorkloadWalltimeRemaining("ns1", "lq1", "cq1", "wl1", 1800*time.Second)
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns1", "lq1", "cq1", "wl1")); got != 1800 {
+		t.Errorf("got %v, want 1800", got)
+	}
+	if got := testutil.CollectAndCount(WorkloadWalltimeRemainingSeconds); got != 1 {
+		t.Errorf("got %d series after update, want 1", got)
+	}
+
+	// Simulate re-admission of wl1 into a different ClusterQueue, plus other workloads
+	// including boundary values (0s and fractional seconds) and same workload name in ns2.
+	ReportWorkloadWalltimeRemaining("ns1", "lq1", "cq2", "wl1", 900*time.Second)
+	ReportWorkloadWalltimeRemaining("ns1", "lq1", "cq1", "wl2", 0)
+	ReportWorkloadWalltimeRemaining("ns2", "lq1", "cq1", "wl1", 1500*time.Millisecond)
+
+	if got := testutil.CollectAndCount(WorkloadWalltimeRemainingSeconds); got != 4 {
+		t.Errorf("got %d series, want 4", got)
+	}
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns1", "lq1", "cq1", "wl2")); got != 0 {
+		t.Errorf("got %v for zero boundary, want 0", got)
+	}
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns2", "lq1", "cq1", "wl1")); got != 1.5 {
+		t.Errorf("got %v for fractional duration, want 1.5", got)
+	}
+
+	// Empty workload name must not act as a wildcard and wipe ns1 series.
+	ClearWorkloadWalltimeRemaining("ns1", "")
+	if got := testutil.CollectAndCount(WorkloadWalltimeRemainingSeconds); got != 4 {
+		t.Errorf("got %d series after clearing empty workload name, want 4", got)
+	}
+
+	// Deleting ns1/wl1 must remove all label combinations (cq1 and cq2) for ns1/wl1,
+	// leaving ns1/wl2 and ns2/wl1 intact.
+	ClearWorkloadWalltimeRemaining("ns1", "wl1")
+	expectFilteredMetricsCount(t, WorkloadWalltimeRemainingSeconds, 0, "namespace", "ns1", "workload", "wl1")
+	expectFilteredMetricsCount(t, WorkloadWalltimeRemainingSeconds, 1, "namespace", "ns1", "workload", "wl2")
+	expectFilteredMetricsCount(t, WorkloadWalltimeRemainingSeconds, 1, "namespace", "ns2", "workload", "wl1")
+	if got := testutil.CollectAndCount(WorkloadWalltimeRemainingSeconds); got != 2 {
+		t.Errorf("got %d series after clearing ns1/wl1, want 2", got)
+	}
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns2", "lq1", "cq1", "wl1")); got != 1.5 {
+		t.Errorf("got %v for ns2/wl1 after clearing ns1/wl1, want 1.5", got)
+	}
+
+	// Deleting ClusterQueue cq1 must clean up remaining series for cq1 only.
+	ReportWorkloadWalltimeRemaining("ns2", "lq2", "cq2", "wl3", 600*time.Second)
+	ClearClusterQueueMetrics("cq1")
+	expectFilteredMetricsCount(t, WorkloadWalltimeRemainingSeconds, 0, "clusterqueue", "cq1")
+	expectFilteredMetricsCount(t, WorkloadWalltimeRemainingSeconds, 1, "clusterqueue", "cq2")
+	if got := testutil.ToFloat64(WorkloadWalltimeRemainingSeconds.WithLabelValues("ns2", "lq2", "cq2", "wl3")); got != 600 {
+		t.Errorf("got %v for cq2 series after clearing cq1, want 600", got)
+	}
+}
+
+func TestReportAndCleanupWalltimePolicyDecisions(t *testing.T) {
+	t.Cleanup(WalltimePolicyDecisionsTotal.Reset)
+	WalltimePolicyDecisionsTotal.Reset()
+
+	ReportWalltimePolicyDecision("policy-a", "Enforce", "default", "DefaultTime")
+	ReportWalltimePolicyDecision("policy-a", "Enforce", "default", "DefaultTime")
+	ReportWalltimePolicyDecision("policy-a", "Enforce", "reject", "MaxWall")
+	ReportWalltimePolicyDecision("policy-a", "Audit", "reject", "MaxTRESMinsPerJob")
+	ReportWalltimePolicyDecision("policy-b", "Enforce", "conflict", "PolicyConflict")
+
+	if got := testutil.ToFloat64(WalltimePolicyDecisionsTotal.WithLabelValues("policy-a", "Enforce", "default", "DefaultTime")); got != 2 {
+		t.Errorf("got %v for policy-a Enforce default DefaultTime, want 2", got)
+	}
+	if got := testutil.ToFloat64(WalltimePolicyDecisionsTotal.WithLabelValues("policy-a", "Enforce", "reject", "MaxWall")); got != 1 {
+		t.Errorf("got %v for policy-a Enforce reject MaxWall, want 1", got)
+	}
+	if got := testutil.ToFloat64(WalltimePolicyDecisionsTotal.WithLabelValues("policy-a", "Audit", "reject", "MaxTRESMinsPerJob")); got != 1 {
+		t.Errorf("got %v for policy-a Audit reject MaxTRESMinsPerJob, want 1", got)
+	}
+	if got := testutil.ToFloat64(WalltimePolicyDecisionsTotal.WithLabelValues("policy-b", "Enforce", "conflict", "PolicyConflict")); got != 1 {
+		t.Errorf("got %v for policy-b Enforce conflict PolicyConflict, want 1", got)
+	}
+	if got := testutil.CollectAndCount(WalltimePolicyDecisionsTotal); got != 4 {
+		t.Errorf("got %d series, want 4", got)
+	}
+
+	ClearWalltimePolicyMetrics("policy-a")
+	expectFilteredMetricsCount(t, WalltimePolicyDecisionsTotal, 0, "policy", "policy-a")
+	expectFilteredMetricsCount(t, WalltimePolicyDecisionsTotal, 1, "policy", "policy-b")
+	if got := testutil.ToFloat64(WalltimePolicyDecisionsTotal.WithLabelValues("policy-b", "Enforce", "conflict", "PolicyConflict")); got != 1 {
+		t.Errorf("got %v for policy-b after clearing policy-a, want 1", got)
+	}
+
+	WalltimePolicyDecisionsTotal.Reset()
+	if got := testutil.CollectAndCount(WalltimePolicyDecisionsTotal); got != 0 {
+		t.Errorf("got %d series after Reset, want 0", got)
+	}
 }
