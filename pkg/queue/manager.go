@@ -21,16 +21,19 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta1"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
+	"sigs.k8s.io/kueue/pkg/constants"
 	utilindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/hierarchy"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -46,6 +49,8 @@ var (
 type options struct {
 	podsReadyRequeuingTimestamp config.RequeuingTimestamp
 	workloadInfoOptions         []workload.InfoOption
+	inFlightMinRequeueInterval  time.Duration
+	clock                       clock.Clock
 }
 
 // Option configures the manager.
@@ -54,6 +59,8 @@ type Option func(*options)
 var defaultOptions = options{
 	podsReadyRequeuingTimestamp: config.EvictionTimestamp,
 	workloadInfoOptions:         []workload.InfoOption{},
+	inFlightMinRequeueInterval:  constants.DefaultInFlightBurnDownMinRequeueInterval,
+	clock:                       realClock,
 }
 
 // WithPodsReadyRequeuingTimestamp sets the timestamp that is used for ordering
@@ -78,6 +85,29 @@ func WithResourceTransformations(transforms []config.ResourceTransformation) Opt
 	}
 }
 
+// WithInFlightMinRequeueInterval sets the minimum delay used when scheduling
+// per-scope in-flight walltime burn-down requeue timers. Non-positive values
+// fall back to constants.DefaultInFlightBurnDownMinRequeueInterval.
+func WithInFlightMinRequeueInterval(d time.Duration) Option {
+	return func(o *options) {
+		if d > 0 {
+			o.inFlightMinRequeueInterval = d
+		} else {
+			o.inFlightMinRequeueInterval = constants.DefaultInFlightBurnDownMinRequeueInterval
+		}
+	}
+}
+
+// WithClock overrides the clock used by the manager and its ClusterQueues.
+// A nil clock is ignored and falls back to the real clock.
+func WithClock(c clock.Clock) Option {
+	return func(o *options) {
+		if c != nil {
+			o.clock = c
+		}
+	}
+}
+
 type Manager struct {
 	sync.RWMutex
 	cond sync.Cond
@@ -94,12 +124,19 @@ type Manager struct {
 	workloadInfoOptions []workload.InfoOption
 
 	hm hierarchy.Manager[*ClusterQueue, *cohort]
+
+	clock    clock.Clock
+	burnDown *inFlightBurnDownController
 }
 
 func NewManager(client client.Client, checker StatusChecker, opts ...Option) *Manager {
 	options := defaultOptions
 	for _, opt := range opts {
 		opt(&options)
+	}
+	clk := options.clock
+	if clk == nil {
+		clk = realClock
 	}
 	m := &Manager{
 		client:         client,
@@ -112,8 +149,10 @@ func NewManager(client client.Client, checker StatusChecker, opts ...Option) *Ma
 		},
 		workloadInfoOptions: options.workloadInfoOptions,
 		hm:                  hierarchy.NewManager[*ClusterQueue, *cohort](newCohort),
+		clock:               clk,
 	}
 	m.cond.L = &m.RWMutex
+	m.burnDown = newInFlightBurnDownController(clk, options.inFlightMinRequeueInterval, m.QueueInadmissibleWorkloads)
 	return m
 }
 
@@ -141,7 +180,7 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 		return errClusterQueueAlreadyExists
 	}
 
-	cqImpl, err := newClusterQueue(cq, m.workloadOrdering)
+	cqImpl, err := newClusterQueueWithClock(cq, m.workloadOrdering, m.clock)
 	if err != nil {
 		return err
 	}
@@ -204,6 +243,7 @@ func (m *Manager) DeleteClusterQueue(cq *kueue.ClusterQueue) {
 	}
 	m.hm.DeleteClusterQueue(cq.Name)
 	metrics.ClearClusterQueueMetrics(cq.Name)
+	m.CancelInFlightBurnDownForClusterQueue(kueue.ClusterQueueReference(cq.Name))
 }
 
 func (m *Manager) AddLocalQueue(ctx context.Context, q *kueue.LocalQueue) error {
@@ -267,7 +307,11 @@ func (m *Manager) DeleteLocalQueue(q *kueue.LocalQueue) {
 	}
 	cq := m.hm.ClusterQueues[qImpl.ClusterQueue]
 	if cq != nil {
+		hadInadmissible := cq.PendingInadmissible() > 0
 		cq.DeleteFromLocalQueue(qImpl)
+		if hadInadmissible && cq.PendingInadmissible() == 0 {
+			m.CancelInFlightBurnDownForClusterQueue(kueue.ClusterQueueReference(qImpl.ClusterQueue))
+		}
 	}
 	delete(m.localQueues, key)
 }
@@ -379,8 +423,22 @@ func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reas
 
 func (m *Manager) DeleteWorkload(w *kueue.Workload) {
 	m.Lock()
-	m.deleteWorkloadFromQueueAndClusterQueue(w, workload.QueueKey(w))
-	m.Unlock()
+	defer m.Unlock()
+	qKey := workload.QueueKey(w)
+	q := m.localQueues[qKey]
+	var cq *ClusterQueue
+	if q != nil {
+		cq = m.hm.ClusterQueues[q.ClusterQueue]
+	}
+	hadInadmissible := cq != nil && cq.PendingInadmissible() > 0
+	m.deleteWorkloadFromQueueAndClusterQueue(w, qKey)
+	// Only cancel burn-down timers here if removing this workload left the
+	// ClusterQueue with zero inadmissible workloads to wake. Quota-holding
+	// deletions/completions/evictions wake and cancel via
+	// QueueAssociatedInadmissibleWorkloadsAfter.
+	if hadInadmissible && cq.PendingInadmissible() == 0 {
+		m.CancelInFlightBurnDownForClusterQueue(kueue.ClusterQueueReference(q.ClusterQueue))
+	}
 }
 
 func (m *Manager) deleteWorkloadFromQueueAndClusterQueue(w *kueue.Workload, qKey string) {
@@ -409,15 +467,24 @@ func (m *Manager) QueueAssociatedInadmissibleWorkloadsAfter(ctx context.Context,
 		action()
 	}
 
-	q := m.localQueues[workload.QueueKey(w)]
-	if q == nil {
-		return
+	var cq *ClusterQueue
+	if q := m.localQueues[workload.QueueKey(w)]; q != nil {
+		cq = m.hm.ClusterQueues[q.ClusterQueue]
 	}
-	cq := m.hm.ClusterQueues[q.ClusterQueue]
+	if cq == nil && w.Status.Admission != nil && w.Status.Admission.ClusterQueue != "" {
+		cq = m.hm.ClusterQueues[string(w.Status.Admission.ClusterQueue)]
+	}
 	if cq == nil {
 		return
 	}
 
+	// Cancel stale burn-down timers under m.Lock before requeuing and broadcasting
+	// so a woken scheduler cycle cannot re-arm a fresh timer and have a delayed
+	// post-unlock cancel wipe it. Lock order is strictly m -> burnDown.mu (timer
+	// callbacks release burnDown.mu before calling QueueInadmissibleWorkloads).
+	for cqName := range m.collectRequeueClusterQueuesLocked(cq) {
+		m.CancelInFlightBurnDownForClusterQueue(cqName)
+	}
 	if m.requeueWorkloadsCQ(ctx, cq) {
 		m.Broadcast()
 	}
@@ -507,16 +574,84 @@ func (m *Manager) UpdateWorkload(oldW, w *kueue.Workload) bool {
 	m.Lock()
 	defer m.Unlock()
 	if oldW.Spec.QueueName != w.Spec.QueueName {
-		m.deleteWorkloadFromQueueAndClusterQueue(w, workload.QueueKey(oldW))
+		oldQKey := workload.QueueKey(oldW)
+		var oldCQ *ClusterQueue
+		var oldCQName string
+		if oldQ := m.localQueues[oldQKey]; oldQ != nil {
+			oldCQName = oldQ.ClusterQueue
+			oldCQ = m.hm.ClusterQueues[oldCQName]
+		}
+		hadInadmissible := oldCQ != nil && oldCQ.PendingInadmissible() > 0
+		m.deleteWorkloadFromQueueAndClusterQueue(w, oldQKey)
+		if hadInadmissible && oldCQ.PendingInadmissible() == 0 {
+			m.CancelInFlightBurnDownForClusterQueue(kueue.ClusterQueueReference(oldCQName))
+		}
 	}
 	return m.AddOrUpdateWorkloadWithoutLock(w)
 }
 
-// CleanUpOnContext tracks the context. When closed, it wakes routines waiting
-// on elements to be available. It should be called before doing any calls to
-// Heads.
+// ScheduleInFlightBurnDown schedules or coalesces a per-scope burn-down requeue
+// timer for workloads held by WalltimePolicy.spec.inFlightLimit.
+// The delay is clamped to max(minRequeueInterval, delta); multiple calls for the
+// same scopeKey coalesce onto a single timer firing at the earliest deadline and
+// aggregate all affected ClusterQueues.
+func (m *Manager) ScheduleInFlightBurnDown(scopeKey string, cqName kueue.ClusterQueueReference, delta time.Duration) {
+	if m.burnDown == nil {
+		return
+	}
+	m.burnDown.schedule(scopeKey, cqName, delta)
+}
+
+// CancelInFlightBurnDownForClusterQueue removes cqName from pending burn-down
+// scopes and cancels any scope timers that no longer reference a ClusterQueue.
+func (m *Manager) CancelInFlightBurnDownForClusterQueue(cqName kueue.ClusterQueueReference) {
+	if m.burnDown == nil {
+		return
+	}
+	m.burnDown.cancelClusterQueue(cqName)
+}
+
+// CancelInFlightBurnDown cancels any pending burn-down timer for scopeKey.
+func (m *Manager) CancelInFlightBurnDown(scopeKey string) {
+	if m.burnDown == nil {
+		return
+	}
+	m.burnDown.cancelScope(scopeKey)
+}
+
+func (m *Manager) collectRequeueClusterQueuesLocked(cq *ClusterQueue) sets.Set[kueue.ClusterQueueReference] {
+	if !cq.HasParent() {
+		return sets.New(kueue.ClusterQueueReference(cq.GetName()))
+	}
+	parent := cq.Parent()
+	if m.hm.CycleChecker.HasCycle(parent) {
+		return nil
+	}
+	cqs := sets.New[kueue.ClusterQueueReference]()
+	collectCohortClusterQueuesLocked(parent.getRootUnsafe(), cqs)
+	return cqs
+}
+
+func collectCohortClusterQueuesLocked(c *cohort, out sets.Set[kueue.ClusterQueueReference]) {
+	for _, cq := range c.ChildCQs() {
+		out.Insert(kueue.ClusterQueueReference(cq.GetName()))
+	}
+	for _, child := range c.ChildCohorts() {
+		collectCohortClusterQueuesLocked(child, out)
+	}
+}
+
+// CleanUpOnContext tracks the context. When closed, it stops active burn-down
+// timers and wakes routines waiting on elements to be available. It should be
+// called before doing any calls to Heads.
 func (m *Manager) CleanUpOnContext(ctx context.Context) {
+	if m.burnDown != nil {
+		m.burnDown.setContext(ctx)
+	}
 	<-ctx.Done()
+	if m.burnDown != nil {
+		m.burnDown.stop()
+	}
 	m.Broadcast()
 }
 
