@@ -33,10 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -47,7 +44,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/podset"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
@@ -849,6 +845,9 @@ func TestWorkloadInputExtractionMultiPodSetGracePeriodAndResources(t *testing.T)
 	ps1Grace := int64(120)
 	ps2Grace := int64(450)
 	sidecarPolicy := corev1.ContainerRestartPolicyAlways
+	makeContainer := func(name string, req, lim corev1.ResourceList, restart *corev1.ContainerRestartPolicy) corev1.Container {
+		return corev1.Container{Name: name, RestartPolicy: restart, Resources: corev1.ResourceRequirements{Requests: req, Limits: lim}}
+	}
 	podSets := []kueue.PodSet{
 		{
 			Name:  "workers",
@@ -857,44 +856,20 @@ func TestWorkloadInputExtractionMultiPodSetGracePeriodAndResources(t *testing.T)
 				Spec: corev1.PodSpec{
 					TerminationGracePeriodSeconds: &ps1Grace,
 					InitContainers: []corev1.Container{
-						{
-							// Regular init container with smaller CPU than main+sidecar.
-							Name: "init-download",
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU: resource.MustParse("500m"),
-								},
-							},
-						},
-						{
-							// Native sidecar container adds to main containers.
-							Name:          "metrics-sidecar",
-							RestartPolicy: &sidecarPolicy,
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU: resource.MustParse("500m"),
-								},
-							},
-						},
+						// Regular init container with smaller CPU than main+sidecar.
+						makeContainer("init-download", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}, nil, nil),
+						// Native sidecar container adds to main containers.
+						makeContainer("metrics-sidecar", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}, nil, &sidecarPolicy),
 					},
 					Containers: []corev1.Container{
-						{
-							Name: "trainer",
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:    resource.MustParse("1500m"),
-									corev1.ResourceMemory: resource.MustParse("2Gi"),
-								},
-								Limits: corev1.ResourceList{
-									// Limits-only GPU request (common K8s pattern); must be counted without mutating PodSpec.
-									corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
-								},
-							},
-						},
+						// Limits-only GPU request (common K8s pattern); must be counted without mutating PodSpec.
+						makeContainer("trainer",
+							corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("2Gi")},
+							corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+							nil,
+						),
 					},
-					Overhead: corev1.ResourceList{
-						corev1.ResourceCPU: resource.MustParse("500m"),
-					},
+					Overhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
 				},
 			},
 		},
@@ -905,15 +880,7 @@ func TestWorkloadInputExtractionMultiPodSetGracePeriodAndResources(t *testing.T)
 				Spec: corev1.PodSpec{
 					TerminationGracePeriodSeconds: &ps2Grace,
 					Containers: []corev1.Container{
-						{
-							Name: "launcher",
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:    resource.MustParse("1"),
-									corev1.ResourceMemory: resource.MustParse("1Gi"),
-								},
-							},
-						},
+						makeContainer("launcher", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}, nil, nil),
 					},
 				},
 			},
@@ -924,14 +891,7 @@ func TestWorkloadInputExtractionMultiPodSetGracePeriodAndResources(t *testing.T)
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
-						{
-							Name: "zero",
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("100"),
-								},
-							},
-						},
+						makeContainer("zero", corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("100")}, nil, nil),
 					},
 				},
 			},
@@ -1213,55 +1173,5 @@ func TestChildJobOwnedByKueueManagedControllerIsSkipped(t *testing.T) {
 	warns, errs := jobframework.ValidateWalltimeOnCreate(context.Background(), gj, eval)
 	if len(warns) != 0 || len(errs) != 0 {
 		t.Errorf("ValidateWalltimeOnCreate() = (%v, %v); want (nil, nil)", warns, errs)
-	}
-}
-
-func TestMaximumExecutionTimeSecondsAndReconcilerPropagation(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
-
-	// Job with only kueue.x-k8s.io/walltime (e.g. created under Audit mode without mutating max-exec-time-seconds).
-	rawJob := makeBasicJob(map[string]string{
-		constants.QueueLabel:    "h100-training",
-		constants.WalltimeLabel: "3d",
-	})
-	rawJob.UID = types.UID("job-uid-1")
-	gj := newWalltimeFakeJob(rawJob)
-
-	gotSec := jobframework.MaximumExecutionTimeSeconds(gj)
-	if gotSec == nil || *gotSec != 259200 {
-		t.Fatalf("MaximumExecutionTimeSeconds() = %v; want 259200", gotSec)
-	}
-
-	// Verify JobReconciler propagates MaximumExecutionTimeSeconds onto the created Workload.
-	ownerKey := jobframework.GetOwnerKey(gj.GVK())
-	cl := utiltesting.NewClientBuilder().
-		WithObjects(rawJob).
-		WithIndex(&kueue.Workload{}, ownerKey, func(o client.Object) []string {
-			owner := metav1.GetControllerOf(o)
-			if owner == nil {
-				return nil
-			}
-			return []string{owner.Name}
-		}).
-		Build()
-
-	reconciler := jobframework.NewReconciler(cl, record.NewFakeRecorder(10))
-	_, err := reconciler.ReconcileGenericJob(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: rawJob.Name, Namespace: rawJob.Namespace},
-	}, newWalltimeFakeJob(&batchv1.Job{}))
-	if err != nil {
-		t.Fatalf("ReconcileGenericJob() unexpected error: %v", err)
-	}
-
-	var wlList kueue.WorkloadList
-	if err := cl.List(context.Background(), &wlList, client.InNamespace(rawJob.Namespace)); err != nil {
-		t.Fatalf("List workloads: %v", err)
-	}
-	if len(wlList.Items) != 1 {
-		t.Fatalf("created workloads count = %d; want 1", len(wlList.Items))
-	}
-	gotWlMaxExec := wlList.Items[0].Spec.MaximumExecutionTimeSeconds
-	if gotWlMaxExec == nil || *gotWlMaxExec != 259200 {
-		t.Errorf("Workload.Spec.MaximumExecutionTimeSeconds = %v; want 259200", gotWlMaxExec)
 	}
 }

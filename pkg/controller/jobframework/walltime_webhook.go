@@ -95,7 +95,7 @@ func ApplyDefaultWalltime(ctx context.Context, job GenericJob, eval walltimeutil
 
 	if eval == nil {
 		if fromWalltime && requestedSeconds != nil {
-			setTranslatedWalltime(obj, *requestedSeconds)
+			setWalltimeMaxExecAndAnnotation(obj, *requestedSeconds, walltimeTranslatedAnnotation)
 		}
 		if requestedSeconds != nil {
 			clearAnnotationValue(obj, walltimeDefaultedAnnotation)
@@ -119,12 +119,12 @@ func ApplyDefaultWalltime(ctx context.Context, job GenericJob, eval walltimeutil
 	}
 
 	if fromWalltime && requestedSeconds != nil {
-		setTranslatedWalltime(obj, *requestedSeconds)
+		setWalltimeMaxExecAndAnnotation(obj, *requestedSeconds, walltimeTranslatedAnnotation)
 		return nil
 	}
 
 	if requestedSeconds == nil && res.DefaultedWalltimeSeconds != nil && *res.DefaultedWalltimeSeconds > 0 {
-		setDefaultedWalltime(obj, *res.DefaultedWalltimeSeconds)
+		setWalltimeMaxExecAndAnnotation(obj, *res.DefaultedWalltimeSeconds, walltimeDefaultedAnnotation)
 	}
 
 	return nil
@@ -240,7 +240,7 @@ func clearAnnotationValue(obj client.Object, key string) {
 	}
 }
 
-func setTranslatedWalltime(obj client.Object, seconds int32) {
+func setWalltimeMaxExecAndAnnotation(obj client.Object, seconds int32, annotationKey string) {
 	formatted := strconv.FormatInt(int64(seconds), 10)
 	labels := obj.GetLabels()
 	if labels == nil {
@@ -253,24 +253,7 @@ func setTranslatedWalltime(obj client.Object, seconds int32) {
 	if anns == nil {
 		anns = make(map[string]string, 1)
 	}
-	anns[walltimeTranslatedAnnotation] = formatted
-	obj.SetAnnotations(anns)
-}
-
-func setDefaultedWalltime(obj client.Object, seconds int32) {
-	formatted := strconv.FormatInt(int64(seconds), 10)
-	labels := obj.GetLabels()
-	if labels == nil {
-		labels = make(map[string]string, 1)
-	}
-	labels[constants.MaxExecTimeSecondsLabel] = formatted
-	obj.SetLabels(labels)
-
-	anns := obj.GetAnnotations()
-	if anns == nil {
-		anns = make(map[string]string, 1)
-	}
-	anns[walltimeDefaultedAnnotation] = formatted
+	anns[annotationKey] = formatted
 	obj.SetAnnotations(anns)
 }
 
