@@ -1112,6 +1112,7 @@ func TestWorkloadWalltimePriorityClassSourceAndEvaluatorError(t *testing.T) {
 func TestWalltimeWarningTrackerConcurrency(t *testing.T) {
 	tracker := newWalltimeWarningTracker()
 	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
 
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
@@ -1127,7 +1128,26 @@ func TestWalltimeWarningTrackerConcurrency(t *testing.T) {
 					tracker.clear(key)
 				}
 			}
+			// End each goroutine with a deterministic marked state for its key.
+			tracker.markWarned(key, epoch)
 		}(g)
 	}
 	wg.Wait()
+
+	for i := 0; i < 4; i++ {
+		key := types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("wl-%d", i)}
+		epoch := walltimeWarningEpoch{uid: types.UID(fmt.Sprintf("uid-%d", i)), admittedAt: t0}
+		otherEpoch := walltimeWarningEpoch{uid: types.UID(fmt.Sprintf("uid-%d", i)), admittedAt: t1}
+
+		if !tracker.hasWarned(key, epoch) {
+			t.Errorf("hasWarned(%v, %+v) = false, want true after concurrent marking", key, epoch)
+		}
+		if tracker.hasWarned(key, otherEpoch) {
+			t.Errorf("hasWarned(%v, %+v) = true, want false for different admittedAt", key, otherEpoch)
+		}
+		tracker.clear(key)
+		if tracker.hasWarned(key, epoch) {
+			t.Errorf("hasWarned(%v, %+v) = true, want false after clear", key, epoch)
+		}
+	}
 }
