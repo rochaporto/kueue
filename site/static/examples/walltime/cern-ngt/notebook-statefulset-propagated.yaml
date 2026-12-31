@@ -1,0 +1,48 @@
+# Child StatefulSet representation of a Kubeflow Notebook with per-Notebook
+# kueue.x-k8s.io/queue-name and kueue.x-k8s.io/walltime labels propagated onto
+# StatefulSet.metadata.labels (also directly runnable on Kind without Kubeflow
+# CRDs installed).
+#
+# Important: place kueue.x-k8s.io/walltime ONLY on StatefulSet.metadata.labels
+# (never duplicate it on spec.template.metadata.labels). Kueue's StatefulSet
+# webhook translates it into kueue.x-k8s.io/max-exec-time-seconds and propagates
+# that label onto spec.template.metadata.labels automatically.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alice-analysis-notebook
+  namespace: ngt-alice
+  labels:
+    app: alice-analysis-notebook
+    kueue.x-k8s.io/queue-name: default
+    kueue.x-k8s.io/walltime: "3d"
+spec:
+  replicas: 1
+  serviceName: alice-analysis-notebook
+  selector:
+    matchLabels:
+      app: alice-analysis-notebook
+  template:
+    metadata:
+      labels:
+        app: alice-analysis-notebook
+    spec:
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: notebook
+          # Substitute your JupyterLab / Kubeflow notebook image in production.
+          image: registry.k8s.io/busybox:1.27.2
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "SIGTERM received: flushing notebook checkpoints..."; exit 0' TERM
+              echo "Notebook StatefulSet session started"
+              sleep 3600 &
+              wait $!
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+              # Uncomment on GPU clusters with NVIDIA device plugin installed:
+              # nvidia.com/gpu: "1"

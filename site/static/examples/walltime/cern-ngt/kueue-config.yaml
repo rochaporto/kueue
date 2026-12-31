@@ -1,0 +1,26 @@
+# Kueue ControllerManager Configuration for the CERN NGT walltime recipe.
+#
+# Feature gates (Kueue v0.10 / config.kueue.x-k8s.io/v1beta1):
+# Pass `--feature-gates=WalltimePolicy=true` in the kueue-controller-manager
+# Deployment container args.
+#
+# Kueue v0.11+ / v1beta2 note:
+# On Kueue releases that support `LocalQueueDefaulting` and
+# `managedJobsNamespaceSelector`, enable `LocalQueueDefaulting=true` (via
+# `--feature-gates` or `featureGates`), replace `integrations.podOptions.namespaceSelector`
+# with top-level `managedJobsNamespaceSelector: { matchLabels: { ngt-managed: "true" } }`,
+# and use `"apps/statefulset"` in `integrations.frameworks`.
+apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+manageJobsWithoutQueueName: false
+integrations:
+  frameworks:
+    - "batch/job"
+    - "pod"
+    - "statefulset" # requires enabling pod integration
+  podOptions:
+    # Strictly opt in labeled user namespaces so kube-system, kueue-system, and
+    # Kubeflow control-plane pods are never intercepted or suspended.
+    namespaceSelector:
+      matchLabels:
+        ngt-managed: "true"

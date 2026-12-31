@@ -1,0 +1,133 @@
+# Managed user namespace opted into Kueue pod/statefulset management.
+# To authorize qos-deadline-exception (14d cap) for a planned deadline run,
+# an administrator adds label: ngt.cern.ch/deadline-exception-allowed: "true"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ngt-alice
+  labels:
+    ngt-managed: "true"
+---
+# Accelerator-tier and CPU ResourceFlavors.
+# On production GPU clusters, uncomment spec.nodeLabels to pin each flavor to
+# its corresponding hardware node pool. Leaving spec empty allows copy-paste
+# verification on CPU-only Kind clusters.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: b300-gpu
+spec: {}
+#  nodeLabels:
+#    accelerator: nvidia-b300
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: t4-gpu
+spec: {}
+#  nodeLabels:
+#    accelerator: nvidia-t4
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: cpu-default
+spec: {}
+---
+# Shared root Cohort governing global walltime defaults, grace period ceilings,
+# and pre-expiry warning lead times across all NGT hardware tiers.
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: Cohort
+metadata:
+  name: ngt-cohort
+spec: {}
+---
+# Standard GPU (T4) and CPU ClusterQueue (7d walltime cap via ngt-t4-tier-cap).
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: t4-gpu
+spec:
+  cohort: ngt-cohort
+  namespaceSelector:
+    matchLabels:
+      ngt-managed: "true"
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: t4-gpu
+          resources:
+            - name: "cpu"
+              nominalQuota: 64
+            - name: "memory"
+              nominalQuota: 256Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 16
+        - name: cpu-default
+          resources:
+            - name: "cpu"
+              nominalQuota: 64
+            - name: "memory"
+              nominalQuota: 256Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 0
+---
+# Scarce high-end GPU (B300) ClusterQueue (3d walltime cap via ngt-b300-tier-cap).
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: b300-gpu
+spec:
+  cohort: ngt-cohort
+  namespaceSelector:
+    matchLabels:
+      ngt-managed: "true"
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: b300-gpu
+          resources:
+            - name: "cpu"
+              nominalQuota: 128
+            - name: "memory"
+              nominalQuota: 1024Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 16
+---
+# Default LocalQueue in the managed user namespace (auto-assigned when
+# LocalQueueDefaulting is enabled and kueue.x-k8s.io/queue-name is omitted).
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: default
+  namespace: ngt-alice
+spec:
+  clusterQueue: t4-gpu
+---
+# Explicit LocalQueue for the T4 GPU tier.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: t4-queue
+  namespace: ngt-alice
+spec:
+  clusterQueue: t4-gpu
+---
+# Explicit LocalQueue for the scarce B300 GPU tier.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: b300-queue
+  namespace: ngt-alice
+spec:
+  clusterQueue: b300-gpu
+---
+# Pre-declared exception QoS class for admin-authorized 14d deadline runs.
+# Guarded by exception-qos-guard.yaml (ValidatingAdmissionPolicy) to prevent
+# unapproved self-escalation beyond the 3d/7d tier ceilings.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: WorkloadPriorityClass
+metadata:
+  name: qos-deadline-exception
+value: 1000
+description: "Admin-authorized 14d walltime exception for planned deadline runs"

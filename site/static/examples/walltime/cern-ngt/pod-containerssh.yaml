@@ -1,0 +1,40 @@
+# ContainerSSH interactive session Pod with explicit walltime, aligned
+# terminationGracePeriodSeconds (300s == ngt-global-defaults gracePeriodSeconds),
+# and clean SIGTERM handling to flush interactive state before SIGKILL.
+#
+# Notes:
+# - Omit kueue.x-k8s.io/walltime to trigger the 24h (86400s) default from
+#   ngt-global-defaults.
+# - On Kueue releases with LocalQueueDefaulting enabled, omitting
+#   kueue.x-k8s.io/queue-name automatically binds to the namespace's `default`
+#   LocalQueue.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: containerssh-alice-gpu-01
+  namespace: ngt-alice
+  labels:
+    app: containerssh
+    kueue.x-k8s.io/queue-name: default
+    kueue.x-k8s.io/walltime: "10h"
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 300
+  containers:
+    - name: shell
+      # Substitute your ContainerSSH interactive session image in production.
+      image: registry.k8s.io/busybox:1.27.2
+      command:
+        - sh
+        - -c
+        - |
+          trap 'echo "SIGTERM received: saving shell history and closing session..."; exit 0' TERM
+          echo "Interactive ContainerSSH session started"
+          sleep 3600 &
+          wait $!
+      resources:
+        requests:
+          cpu: "1"
+          memory: 256Mi
+          # Uncomment on GPU clusters with NVIDIA device plugin installed:
+          # nvidia.com/gpu: "1"
