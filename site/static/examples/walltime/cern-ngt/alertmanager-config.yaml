@@ -1,0 +1,41 @@
+# Generic Alertmanager configuration routing pre-expiry warnings to a user
+# notification webhook and policy/cutover alerts to platform operations.
+# Replace placeholder example.org endpoints and credentials via Kubernetes
+# Secrets (never commit live webhook tokens or SMTP passwords).
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: platform-ops-webhook
+  group_by: ["alertname", "namespace", "workload"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  routes:
+    - matchers:
+        - channel="ngt-session-webhook"
+      receiver: session-expiry-webhook
+      repeat_interval: 30m
+    - matchers:
+        - channel="ngt-platform-ops"
+      receiver: platform-ops-webhook
+
+receivers:
+  - name: session-expiry-webhook
+    webhook_configs:
+      - url: https://notifications.example.org/webhooks/kueue-walltime
+        send_resolved: false
+    # Optional Slack or email delivery (configure credentials via Secret mounts):
+    # slack_configs:
+    #   - api_url_file: /etc/alertmanager/secrets/slack-webhook-url
+    #     channel: "#compute-walltime-warnings"
+    #     title: "{{ .CommonAnnotations.summary }}"
+    #     text: "{{ .CommonAnnotations.description }}"
+    # email_configs:
+    #   - to: compute-users@example.org
+    #     from: alertmanager@example.org
+    #     smarthost: smtp.example.org:587
+  - name: platform-ops-webhook
+    webhook_configs:
+      - url: https://notifications.example.org/webhooks/kueue-platform-ops
+        send_resolved: true

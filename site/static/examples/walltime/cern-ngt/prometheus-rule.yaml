@@ -1,0 +1,42 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ngt-walltime-pre-expiry
+  namespace: kueue-system
+spec:
+  groups:
+    - name: kueue.walltime.ngt
+      rules:
+        - alert: NGTSessionWalltimeExpiringSoon
+          expr: |
+            kueue_workload_walltime_remaining_seconds > 0
+            and kueue_workload_walltime_remaining_seconds <= 3600
+          for: 1m
+          labels:
+            severity: warning
+            channel: ngt-session-webhook
+          annotations:
+            summary: "Workload {{ $labels.namespace }}/{{ $labels.workload }} expires in {{ $value | humanizeDuration }}"
+            description: "Workload {{ $labels.workload }} in LocalQueue {{ $labels.localqueue }} (ClusterQueue {{ $labels.clusterqueue }}) has {{ $value | humanizeDuration }} remaining. Save notebook state or flush checkpoints before SIGTERM (5m grace period)."
+        - alert: NGTWalltimeAuditDecisionsObserved
+          expr: |
+            sum by (policy, action, reason) (
+              increase(kueue_walltime_policy_decisions_total{mode="Audit"}[1h])
+            ) > 0
+          for: 5m
+          labels:
+            severity: info
+            channel: ngt-platform-ops
+          annotations:
+            summary: "Audit-mode WalltimePolicy {{ $labels.policy }} recorded {{ $labels.action }} ({{ $labels.reason }})"
+            description: "Dry-run WalltimePolicy {{ $labels.policy }} recorded Audit decisions in the last hour. Compare against legacy policy logs to confirm cutover parity before switching to Enforce."
+        - alert: NGTWalltimePolicyConflict
+          expr: |
+            increase(kueue_walltime_policy_decisions_total{action=~"conflict|deny",reason="PolicyConflict"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+            channel: ngt-platform-ops
+          annotations:
+            summary: "Overlapping WalltimePolicy conflict detected on {{ $labels.policy }}"
+            description: "WalltimePolicy {{ $labels.policy }} recorded a PolicyConflict in {{ $labels.mode }} mode; resolve overlapping targets before workloads are denied."

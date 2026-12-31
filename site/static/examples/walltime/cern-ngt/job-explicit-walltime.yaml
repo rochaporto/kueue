@@ -1,0 +1,38 @@
+# Batch Job declaring an explicit 10h walltime on the scarce B300 GPU queue
+# (within the 3d / 259200s ngt-b300-tier-cap ceiling; up to "3d" is allowed).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hlt-model-train-01
+  namespace: ngt-alice
+  labels:
+    kueue.x-k8s.io/queue-name: b300-queue
+    kueue.x-k8s.io/walltime: "10h"
+spec:
+  parallelism: 1
+  completions: 1
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      # Aligned with ngt-global-defaults gracePeriodSeconds (300s).
+      # Kueue validates this ceiling without mutating PodSpec.
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: trainer
+          # Substitute your training container image in production.
+          image: registry.k8s.io/busybox:1.27.2
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "SIGTERM received: flushing training checkpoint..."; exit 0' TERM
+              echo "Training job started"
+              sleep 3600 &
+              wait $!
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+              # Uncomment on GPU clusters with NVIDIA device plugin installed:
+              # nvidia.com/gpu: "4"

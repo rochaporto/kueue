@@ -1,0 +1,30 @@
+# Negative test case: Batch Job requesting 10d on the default LocalQueue (t4-gpu).
+# Under walltime-policies-enforce.yaml, admission rejects this Job synchronously
+# because 10d (864000s) exceeds the 7d (604800s) ceiling on ngt-t4-tier-cap
+# (reason: MaxWall). On b300-queue, any duration above 3d (e.g., "5d") is
+# rejected by ngt-b300-tier-cap. Syntactically invalid values (e.g., "10w" or
+# "-5h") and combining walltime with max-exec-time-seconds are also rejected.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hlt-over-cap-10d
+  namespace: ngt-alice
+  labels:
+    kueue.x-k8s.io/queue-name: default
+    kueue.x-k8s.io/walltime: "10d"
+spec:
+  parallelism: 1
+  completions: 1
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: trainer
+          image: registry.k8s.io/busybox:1.27.2
+          command: ["sh", "-c", "sleep 60"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi

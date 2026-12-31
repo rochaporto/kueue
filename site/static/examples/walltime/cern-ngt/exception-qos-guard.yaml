@@ -1,0 +1,44 @@
+# Native Kubernetes ValidatingAdmissionPolicy restricting qos-deadline-exception
+# (which carries overridePartitionMax: Allow up to 14d) to admin-approved
+# namespaces labeled ngt.cern.ch/deadline-exception-allowed=true.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ngt-guard-deadline-exception-qos
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["statefulsets"]
+  validations:
+    - expression: >-
+        !(has(object.metadata.labels) &&
+          'kueue.x-k8s.io/priority-class' in object.metadata.labels &&
+          object.metadata.labels['kueue.x-k8s.io/priority-class'] == 'qos-deadline-exception') ||
+        (has(namespaceObject.metadata.labels) &&
+          'ngt.cern.ch/deadline-exception-allowed' in namespaceObject.metadata.labels &&
+          namespaceObject.metadata.labels['ngt.cern.ch/deadline-exception-allowed'] == 'true')
+      message: "qos-deadline-exception requires an admin-approved namespace (ngt.cern.ch/deadline-exception-allowed=true)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ngt-guard-deadline-exception-qos-binding
+spec:
+  policyName: ngt-guard-deadline-exception-qos
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        ngt-managed: "true"

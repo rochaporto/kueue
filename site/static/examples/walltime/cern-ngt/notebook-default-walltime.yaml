@@ -1,0 +1,40 @@
+# Kubeflow Notebook CR illustrating zero-patch 24h default walltime enforcement.
+#
+# Why no kueue.x-k8s.io/walltime label is set on the Notebook CR itself:
+# Standard Kubeflow notebook-controller creates a child StatefulSet in ngt-alice
+# without copying arbitrary Notebook.metadata.labels. Enabling Kueue's
+# statefulset integration together with LocalQueueDefaulting automatically binds
+# the child StatefulSet to the `default` LocalQueue and applies the 24h default
+# and 7d cap with zero Kubeflow controller patches.
+#
+# For per-Notebook custom walltime labels (e.g., "3d"), propagate
+# kueue.x-k8s.io/* labels onto the child StatefulSet's metadata.labels
+# (see notebook-statefulset-propagated.yaml).
+apiVersion: kubeflow.org/v1
+kind: Notebook
+metadata:
+  name: alice-analysis-notebook
+  namespace: ngt-alice
+spec:
+  template:
+    spec:
+      # Aligned with ngt-global-defaults gracePeriodSeconds (300s).
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: notebook
+          # Substitute your JupyterLab / Kubeflow notebook image in production.
+          image: registry.k8s.io/busybox:1.27.2
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "SIGTERM received: saving notebook checkpoints..."; exit 0' TERM
+              echo "Kubeflow Notebook session started"
+              sleep 3600 &
+              wait $!
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+              # Uncomment on GPU clusters with NVIDIA device plugin installed:
+              # nvidia.com/gpu: "1"

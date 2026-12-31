@@ -1,0 +1,41 @@
+# Batch Job using the pre-declared qos-deadline-exception WorkloadPriorityClass
+# (overridePartitionMax: Allow, 14d cap) to override b300-gpu's 3d tier ceiling.
+#
+# Guardrail requirement:
+# exception-qos-guard.yaml (ValidatingAdmissionPolicy) denies this Job unless an
+# administrator has labeled the namespace:
+#   kubectl label namespace ngt-alice ngt.cern.ch/deadline-exception-allowed=true
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hlt-deadline-run-14d
+  namespace: ngt-alice
+  labels:
+    kueue.x-k8s.io/queue-name: b300-queue
+    kueue.x-k8s.io/priority-class: qos-deadline-exception
+    kueue.x-k8s.io/walltime: "14d"
+spec:
+  parallelism: 1
+  completions: 1
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: trainer
+          image: registry.k8s.io/busybox:1.27.2
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "SIGTERM received: flushing deadline-run checkpoint..."; exit 0' TERM
+              echo "Deadline-exception training job started"
+              sleep 3600 &
+              wait $!
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+              # Uncomment on GPU clusters with NVIDIA device plugin installed:
+              # nvidia.com/gpu: "4"

@@ -1,0 +1,21 @@
+# Kueue ControllerManager Configuration for the CERN NGT walltime recipe.
+# Scopes Kueue management strictly to labeled user namespaces (ngt-managed=true)
+# so kube-system, kueue-system, and Kubeflow control-plane pods are never
+# intercepted or suspended.
+apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+featureGates:
+  WalltimePolicy: true
+  LocalQueueDefaulting: true
+managedJobsNamespaceSelector:
+  matchLabels:
+    ngt-managed: "true"
+integrations:
+  frameworks:
+    - "batch/job"
+    - "pod"
+    - "statefulset" # requires enabling pod integration
+  podOptions:
+    namespaceSelector:
+      matchLabels:
+        ngt-managed: "true"
