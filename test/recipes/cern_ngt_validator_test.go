@@ -32,6 +32,7 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/statefulset"
+	"sigs.k8s.io/kueue/pkg/hierarchy/walltime"
 	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 )
@@ -55,14 +56,9 @@ func validateConfiguration(b *recipeBundle) []error {
 	cfg := b.configs[0].obj
 	file := b.configs[0].file
 
-	if !cfg.FeatureGates["WalltimePolicy"] {
-		errs = append(errs, fmt.Errorf("%s: featureGates.WalltimePolicy must be true", file))
+	if cfg.ManageJobsWithoutQueueName {
+		errs = append(errs, fmt.Errorf("%s: manageJobsWithoutQueueName must be false on Kueue v0.10", file))
 	}
-	if !cfg.FeatureGates["LocalQueueDefaulting"] {
-		errs = append(errs, fmt.Errorf("%s: featureGates.LocalQueueDefaulting must be true", file))
-	}
-
-	errs = append(errs, validateManagedNamespaceSelector(file, "managedJobsNamespaceSelector", cfg.ManagedJobsNamespaceSelector, b)...)
 
 	if cfg.Integrations == nil {
 		errs = append(errs, fmt.Errorf("%s: integrations must be configured", file))
@@ -76,11 +72,13 @@ func validateConfiguration(b *recipeBundle) []error {
 	if !slices.Contains(frameworks, "pod") {
 		errs = append(errs, fmt.Errorf("%s: integrations.frameworks %v must include %q", file, frameworks, "pod"))
 	}
-	if !slices.Contains(frameworks, statefulset.FrameworkName) && !slices.Contains(frameworks, "apps/statefulset") {
-		errs = append(errs, fmt.Errorf("%s: integrations.frameworks %v must include %q or %q", file, frameworks, statefulset.FrameworkName, "apps/statefulset"))
+	if !slices.Contains(frameworks, statefulset.FrameworkName) {
+		errs = append(errs, fmt.Errorf("%s: integrations.frameworks %v must include %q", file, frameworks, statefulset.FrameworkName))
 	}
 
-	if cfg.Integrations.PodOptions != nil && cfg.Integrations.PodOptions.NamespaceSelector != nil {
+	if cfg.Integrations.PodOptions == nil || cfg.Integrations.PodOptions.NamespaceSelector == nil {
+		errs = append(errs, fmt.Errorf("%s: integrations.podOptions.namespaceSelector must be configured", file))
+	} else {
 		errs = append(errs, validateManagedNamespaceSelector(file, "integrations.podOptions.namespaceSelector", cfg.Integrations.PodOptions.NamespaceSelector, b)...)
 	}
 
@@ -156,6 +154,19 @@ func validateTopology(b *recipeBundle) []error {
 		}
 	}
 
+	if b300CQ, ok := b.clusterQ[cernNGTB300QueueName]; ok {
+		if got := b300CQ.obj.Labels[cernNGTTierLabelKey]; got != cernNGTB300TierValue {
+			errs = append(errs, fmt.Errorf("%s: ClusterQueue %q must carry label %s=%q, got %q",
+				b300CQ.file, b300CQ.obj.Name, cernNGTTierLabelKey, cernNGTB300TierValue, got))
+		}
+	}
+	if t4CQ, ok := b.clusterQ[cernNGTGeneralQueueName]; ok {
+		if got := t4CQ.obj.Labels[cernNGTTierLabelKey]; got == cernNGTB300TierValue {
+			errs = append(errs, fmt.Errorf("%s: ClusterQueue %q must not carry label %s=%q",
+				t4CQ.file, t4CQ.obj.Name, cernNGTTierLabelKey, cernNGTB300TierValue))
+		}
+	}
+
 	for _, cqName := range sortedKeys(b.clusterQ) {
 		item := b.clusterQ[cqName]
 		cq := item.obj
@@ -217,7 +228,7 @@ func validateTopology(b *recipeBundle) []error {
 		}
 	}
 	if !foundDefaultLQ {
-		errs = append(errs, fmt.Errorf("missing %q LocalQueue required for LocalQueueDefaulting", cernNGTDefaultLocalQueue))
+		errs = append(errs, fmt.Errorf("missing required %q LocalQueue", cernNGTDefaultLocalQueue))
 	}
 
 	wpc, ok := b.priorities[cernNGTExceptionQoSName]
@@ -241,11 +252,14 @@ func validateWalltimePolicies(b *recipeBundle) []error {
 	}
 
 	// Validate each individual policy against Kueue's real WalltimePolicy
-	// validator, targetRef resolution, and KEP 1A scope (no KEP 1B inFlightLimit).
+	// validator, targetRef/targetSelector resolution, conflict-free matching, and
+	// KEP 1A scope (no KEP 1B inFlightLimit).
 	validateSet := func(setName string, policies map[string]sourcedObj[*kueuealpha.WalltimePolicy], expectedMode kueuealpha.EnforcementMode) {
+		policyList := make([]kueuealpha.WalltimePolicy, 0, len(policies))
 		for _, name := range sortedKeys(policies) {
 			item := policies[name]
 			wp := item.obj
+			policyList = append(policyList, *wp)
 			if fieldErrs := webhooks.ValidateWalltimePolicy(wp); len(fieldErrs) > 0 {
 				errs = append(errs, fmt.Errorf("%s: WalltimePolicy %q failed webhook validation: %v", item.file, wp.Name, fieldErrs.ToAggregate()))
 			}
@@ -260,7 +274,8 @@ func validateWalltimePolicies(b *recipeBundle) []error {
 				errs = append(errs, err)
 			}
 		}
-		errs = append(errs, validateNumericPolicyContracts(setName, policies)...)
+		errs = append(errs, detectPolicyConflictsInBundle(setName, policyList, b)...)
+		errs = append(errs, validateNumericPolicyContracts(setName, policies, b)...)
 	}
 
 	validateSet("Audit", b.auditWPs, kueuealpha.EnforcementModeAudit)
@@ -276,7 +291,8 @@ func validateWalltimePolicies(b *recipeBundle) []error {
 	}
 
 	// Verify 1:1 parity between Audit and Enforce policy sets: identical names,
-	// targetRefs, and numeric bounds, differing only in enforcementMode.
+	// targets (targetRef and targetSelector), and numeric bounds, differing only
+	// in enforcementMode.
 	auditNames := sortedKeys(b.auditWPs)
 	enforceNames := sortedKeys(b.enforceWPs)
 	if !slices.Equal(auditNames, enforceNames) {
@@ -302,9 +318,15 @@ func validateWalltimePolicies(b *recipeBundle) []error {
 }
 
 func resolveWalltimeTargetRef(b *recipeBundle, file string, wp *kueuealpha.WalltimePolicy) error {
-	if wp.Spec.TargetRef == nil {
-		return fmt.Errorf("%s: WalltimePolicy %q must set spec.targetRef", file, wp.Name)
+	switch {
+	case wp.Spec.TargetRef == nil && wp.Spec.TargetSelector == nil:
+		return fmt.Errorf("%s: WalltimePolicy %q must set exactly one of spec.targetRef or spec.targetSelector", file, wp.Name)
+	case wp.Spec.TargetRef != nil && wp.Spec.TargetSelector != nil:
+		return fmt.Errorf("%s: WalltimePolicy %q must not set both spec.targetRef and spec.targetSelector", file, wp.Name)
+	case wp.Spec.TargetSelector != nil:
+		return resolveWalltimeTargetSelector(b, file, wp)
 	}
+
 	ref := wp.Spec.TargetRef
 	switch ref.Kind {
 	case kueuealpha.PolicyTargetKindCohort:
@@ -333,10 +355,103 @@ func resolveWalltimeTargetRef(b *recipeBundle, file string, wp *kueuealpha.Wallt
 	return nil
 }
 
-func validateNumericPolicyContracts(setName string, policies map[string]sourcedObj[*kueuealpha.WalltimePolicy]) []error {
+func resolveWalltimeTargetSelector(b *recipeBundle, file string, wp *kueuealpha.WalltimePolicy) error {
+	sel := wp.Spec.TargetSelector
+	if _, err := metav1.LabelSelectorAsSelector(&sel.LabelSelector); err != nil {
+		return fmt.Errorf("%s: WalltimePolicy %q has invalid targetSelector: %w", file, wp.Name, err)
+	}
+
+	matched := 0
+	switch sel.Kind {
+	case kueuealpha.PolicyTargetKindCohort:
+		for _, name := range sortedKeys(b.cohorts) {
+			obj := b.cohorts[name].obj
+			ok, err := walltime.MatchesTarget(wp, sel.Kind, "", obj.Name, obj.Labels)
+			if err != nil {
+				return fmt.Errorf("%s: evaluating WalltimePolicy %q targetSelector: %w", file, wp.Name, err)
+			}
+			if ok {
+				matched++
+			}
+		}
+	case kueuealpha.PolicyTargetKindClusterQueue:
+		for _, name := range sortedKeys(b.clusterQ) {
+			obj := b.clusterQ[name].obj
+			ok, err := walltime.MatchesTarget(wp, sel.Kind, "", obj.Name, obj.Labels)
+			if err != nil {
+				return fmt.Errorf("%s: evaluating WalltimePolicy %q targetSelector: %w", file, wp.Name, err)
+			}
+			if ok {
+				matched++
+			}
+		}
+	case kueuealpha.PolicyTargetKindLocalQueue:
+		for key, item := range b.localQ {
+			obj := item.obj
+			ok, err := walltime.MatchesTarget(wp, sel.Kind, key.namespace, key.name, obj.Labels)
+			if err != nil {
+				return fmt.Errorf("%s: evaluating WalltimePolicy %q targetSelector: %w", file, wp.Name, err)
+			}
+			if ok {
+				matched++
+			}
+		}
+	case kueuealpha.PolicyTargetKindWorkloadPriorityClass:
+		for _, name := range sortedKeys(b.priorities) {
+			obj := b.priorities[name].obj
+			ok, err := walltime.MatchesTarget(wp, sel.Kind, "", obj.Name, obj.Labels)
+			if err != nil {
+				return fmt.Errorf("%s: evaluating WalltimePolicy %q targetSelector: %w", file, wp.Name, err)
+			}
+			if ok {
+				matched++
+			}
+		}
+	default:
+		return fmt.Errorf("%s: WalltimePolicy %q has unsupported targetSelector.kind %q", file, wp.Name, sel.Kind)
+	}
+
+	if matched == 0 {
+		return fmt.Errorf("%s: WalltimePolicy %q targetSelector for %s does not match any declared %s", file, wp.Name, sel.Kind, sel.Kind)
+	}
+	return nil
+}
+
+func detectPolicyConflictsInBundle(setName string, policies []kueuealpha.WalltimePolicy, b *recipeBundle) []error {
+	var errs []error
+	check := func(kind kueuealpha.PolicyTargetKind, ns, name string, lbls map[string]string) {
+		conflict, err := walltime.DetectTargetConflicts(policies, kind, ns, name, lbls)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s policies: evaluating target conflicts for %s %s: %w", setName, kind, name, err))
+			return
+		}
+		if conflict != nil {
+			errs = append(errs, fmt.Errorf("%s policies: %s", setName, conflict.Message()))
+		}
+	}
+
+	for _, name := range sortedKeys(b.cohorts) {
+		obj := b.cohorts[name].obj
+		check(kueuealpha.PolicyTargetKindCohort, "", obj.Name, obj.Labels)
+	}
+	for _, name := range sortedKeys(b.clusterQ) {
+		obj := b.clusterQ[name].obj
+		check(kueuealpha.PolicyTargetKindClusterQueue, "", obj.Name, obj.Labels)
+	}
+	for key, item := range b.localQ {
+		check(kueuealpha.PolicyTargetKindLocalQueue, key.namespace, key.name, item.obj.Labels)
+	}
+	for _, name := range sortedKeys(b.priorities) {
+		obj := b.priorities[name].obj
+		check(kueuealpha.PolicyTargetKindWorkloadPriorityClass, "", obj.Name, obj.Labels)
+	}
+	return errs
+}
+
+func validateNumericPolicyContracts(setName string, policies map[string]sourcedObj[*kueuealpha.WalltimePolicy], b *recipeBundle) []error {
 	var errs []error
 
-	findByTarget := func(kind kueuealpha.PolicyTargetKind, name string) *kueuealpha.WalltimePolicy {
+	findByTargetRef := func(kind kueuealpha.PolicyTargetKind, name string) *kueuealpha.WalltimePolicy {
 		for _, pName := range sortedKeys(policies) {
 			wp := policies[pName].obj
 			if wp.Spec.TargetRef != nil && wp.Spec.TargetRef.Kind == kind && wp.Spec.TargetRef.Name == name {
@@ -346,9 +461,19 @@ func validateNumericPolicyContracts(setName string, policies map[string]sourcedO
 		return nil
 	}
 
-	// 1. Global Cohort defaults: default 24h (86400s), general max 7d (604800s),
-	// grace period 5m (300s), warning lead time 1h (3600s).
-	cohortWP := findByTarget(kueuealpha.PolicyTargetKindCohort, cernNGTCohortName)
+	findByTargetSelector := func(kind kueuealpha.PolicyTargetKind) *kueuealpha.WalltimePolicy {
+		for _, pName := range sortedKeys(policies) {
+			wp := policies[pName].obj
+			if wp.Spec.TargetSelector != nil && wp.Spec.TargetSelector.Kind == kind {
+				return wp
+			}
+		}
+		return nil
+	}
+
+	// 1. Global Cohort defaults: default 24h (86400s), 14d Cohort safety ceiling
+	// (1209600s), grace period 5m (300s), warning lead time 1h (3600s).
+	cohortWP := findByTargetRef(kueuealpha.PolicyTargetKindCohort, cernNGTCohortName)
 	if cohortWP == nil || cohortWP.Spec.Duration == nil {
 		errs = append(errs, fmt.Errorf("%s policies: missing WalltimePolicy targeting Cohort/%s with duration limits", setName, cernNGTCohortName))
 	} else {
@@ -356,8 +481,8 @@ func validateNumericPolicyContracts(setName string, policies map[string]sourcedO
 		if d.DefaultSeconds == nil || *d.DefaultSeconds != expectedDefaultSeconds {
 			errs = append(errs, fmt.Errorf("%s policy %q: duration.defaultSeconds = %v, want %d (24h)", setName, cohortWP.Name, int32PtrStr(d.DefaultSeconds), expectedDefaultSeconds))
 		}
-		if d.MaxSeconds == nil || *d.MaxSeconds != expectedGeneralCapSeconds {
-			errs = append(errs, fmt.Errorf("%s policy %q: duration.maxSeconds = %v, want %d (7d)", setName, cohortWP.Name, int32PtrStr(d.MaxSeconds), expectedGeneralCapSeconds))
+		if d.MaxSeconds == nil || *d.MaxSeconds != expectedCohortCeilingSeconds {
+			errs = append(errs, fmt.Errorf("%s policy %q: duration.maxSeconds = %v, want %d (14d Cohort safety ceiling)", setName, cohortWP.Name, int32PtrStr(d.MaxSeconds), expectedCohortCeilingSeconds))
 		}
 		if d.GracePeriodSeconds == nil || *d.GracePeriodSeconds != expectedGracePeriodSeconds {
 			errs = append(errs, fmt.Errorf("%s policy %q: duration.gracePeriodSeconds = %v, want %d (5m)", setName, cohortWP.Name, int32PtrStr(d.GracePeriodSeconds), expectedGracePeriodSeconds))
@@ -367,16 +492,42 @@ func validateNumericPolicyContracts(setName string, policies map[string]sourcedO
 		}
 	}
 
-	// 2. General / t4-gpu tier cap: 7d (604800s).
-	t4WP := findByTarget(kueuealpha.PolicyTargetKindClusterQueue, cernNGTGeneralQueueName)
+	// 2. General / t4-gpu tier cap: ClusterQueue targetSelector (ngt-tier NotIn ["b300"])
+	// enforcing 7d (604800s) on t4-gpu and any future unlabeled ClusterQueue.
+	t4WP := findByTargetSelector(kueuealpha.PolicyTargetKindClusterQueue)
 	if t4WP == nil || t4WP.Spec.Duration == nil {
-		errs = append(errs, fmt.Errorf("%s policies: missing WalltimePolicy targeting ClusterQueue/%s with duration limits", setName, cernNGTGeneralQueueName))
-	} else if t4WP.Spec.Duration.MaxSeconds == nil || *t4WP.Spec.Duration.MaxSeconds != expectedGeneralCapSeconds {
-		errs = append(errs, fmt.Errorf("%s policy %q: duration.maxSeconds = %v, want %d (7d)", setName, t4WP.Name, int32PtrStr(t4WP.Spec.Duration.MaxSeconds), expectedGeneralCapSeconds))
+		errs = append(errs, fmt.Errorf("%s policies: missing WalltimePolicy using ClusterQueue targetSelector with duration limits", setName))
+	} else {
+		if t4WP.Spec.Duration.MaxSeconds == nil || *t4WP.Spec.Duration.MaxSeconds != expectedGeneralCapSeconds {
+			errs = append(errs, fmt.Errorf("%s policy %q: duration.maxSeconds = %v, want %d (7d)", setName, t4WP.Name, int32PtrStr(t4WP.Spec.Duration.MaxSeconds), expectedGeneralCapSeconds))
+		}
+		expectedExpr := metav1.LabelSelectorRequirement{
+			Key:      cernNGTTierLabelKey,
+			Operator: metav1.LabelSelectorOpNotIn,
+			Values:   []string{cernNGTB300TierValue},
+		}
+		sel := t4WP.Spec.TargetSelector.LabelSelector
+		if len(sel.MatchLabels) != 0 || len(sel.MatchExpressions) != 1 || !equality.Semantic.DeepEqual(sel.MatchExpressions[0], expectedExpr) {
+			errs = append(errs, fmt.Errorf("%s policy %q: targetSelector.labelSelector must match only %s NotIn [%q], got %+v",
+				setName, t4WP.Name, cernNGTTierLabelKey, cernNGTB300TierValue, sel))
+		}
+		if t4CQ, ok := b.clusterQ[cernNGTGeneralQueueName]; ok {
+			if matched, err := walltime.MatchesTarget(t4WP, kueuealpha.PolicyTargetKindClusterQueue, "", t4CQ.obj.Name, t4CQ.obj.Labels); err != nil || !matched {
+				errs = append(errs, fmt.Errorf("%s policy %q: targetSelector must match ClusterQueue/%s (matched=%v, err=%v)", setName, t4WP.Name, cernNGTGeneralQueueName, matched, err))
+			}
+		}
+		if b300CQ, ok := b.clusterQ[cernNGTB300QueueName]; ok {
+			if matched, err := walltime.MatchesTarget(t4WP, kueuealpha.PolicyTargetKindClusterQueue, "", b300CQ.obj.Name, b300CQ.obj.Labels); err != nil || matched {
+				errs = append(errs, fmt.Errorf("%s policy %q: targetSelector must NOT match ClusterQueue/%s (matched=%v, err=%v)", setName, t4WP.Name, cernNGTB300QueueName, matched, err))
+			}
+		}
+		if matched, err := walltime.MatchesTarget(t4WP, kueuealpha.PolicyTargetKindClusterQueue, "", "future-unlabeled-cq", nil); err != nil || !matched {
+			errs = append(errs, fmt.Errorf("%s policy %q: targetSelector must match future unlabeled ClusterQueue (matched=%v, err=%v)", setName, t4WP.Name, matched, err))
+		}
 	}
 
 	// 3. Scarce b300-gpu tier cap: 3d (259200s).
-	b300WP := findByTarget(kueuealpha.PolicyTargetKindClusterQueue, cernNGTB300QueueName)
+	b300WP := findByTargetRef(kueuealpha.PolicyTargetKindClusterQueue, cernNGTB300QueueName)
 	if b300WP == nil || b300WP.Spec.Duration == nil {
 		errs = append(errs, fmt.Errorf("%s policies: missing WalltimePolicy targeting ClusterQueue/%s with duration limits", setName, cernNGTB300QueueName))
 	} else if b300WP.Spec.Duration.MaxSeconds == nil || *b300WP.Spec.Duration.MaxSeconds != expectedB300CapSeconds {
@@ -384,7 +535,7 @@ func validateNumericPolicyContracts(setName string, policies map[string]sourcedO
 	}
 
 	// 4. Exception tier: 14d (1209600s) with overridePartitionMax: Allow.
-	excWP := findByTarget(kueuealpha.PolicyTargetKindWorkloadPriorityClass, cernNGTExceptionQoSName)
+	excWP := findByTargetRef(kueuealpha.PolicyTargetKindWorkloadPriorityClass, cernNGTExceptionQoSName)
 	if excWP == nil || excWP.Spec.Duration == nil {
 		errs = append(errs, fmt.Errorf("%s policies: missing WalltimePolicy targeting WorkloadPriorityClass/%s with duration limits", setName, cernNGTExceptionQoSName))
 	} else {

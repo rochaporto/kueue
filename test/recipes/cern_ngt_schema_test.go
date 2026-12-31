@@ -24,7 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
+	goruntime "runtime"
 	"slices"
 	"strings"
 
@@ -33,17 +33,26 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta1"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
+	kueueconfig "sigs.k8s.io/kueue/pkg/config"
+
+	// Register built-in job framework integrations (batch/job, pod, statefulset)
+	// so pkg/config.Load validates integrations.frameworks identically to the
+	// live controller-manager binary.
+	_ "sigs.k8s.io/kueue/pkg/controller/jobs"
 )
 
 const (
 	cernNGTManagedLabelKey   = "ngt-managed"
 	cernNGTManagedLabelValue = "true"
+	cernNGTTierLabelKey      = "ngt-tier"
+	cernNGTB300TierValue     = "b300"
 
 	cernNGTCohortName          = "ngt-cohort"
 	cernNGTGeneralQueueName    = "t4-gpu"
@@ -52,28 +61,70 @@ const (
 	cernNGTDefaultLocalQueue   = "default"
 	cernNGTExceptionAllowLabel = "ngt.cern.ch/deadline-exception-allowed"
 
-	expectedDefaultSeconds     int32 = 86400   // 24h
-	expectedGeneralCapSeconds  int32 = 604800  // 7d
-	expectedB300CapSeconds     int32 = 259200  // 3d
-	expectedExceptionSeconds   int32 = 1209600 // 14d
-	expectedGracePeriodSeconds int32 = 300     // 5m
-	expectedWarningLeadSeconds int32 = 3600    // 1h
+	expectedDefaultSeconds       int32 = 86400   // 24h
+	expectedGeneralCapSeconds    int32 = 604800  // 7d
+	expectedB300CapSeconds       int32 = 259200  // 3d
+	expectedCohortCeilingSeconds int32 = 1209600 // 14d
+	expectedExceptionSeconds     int32 = 1209600 // 14d
+	expectedGracePeriodSeconds   int32 = 300     // 5m
+	expectedWarningLeadSeconds   int32 = 3600    // 1h
 
-	auditPoliciesFile   = "walltime-policies-audit.yaml"
-	enforcePoliciesFile = "walltime-policies-enforce.yaml"
-	alertmanagerFile    = "alertmanager-config.yaml"
-	overCapJobFile      = "job-over-cap-rejected.yaml"
-	defaultWalltimeFile = "job-default-walltime.yaml"
-	propagatedSTSFile   = "notebook-statefulset-propagated.yaml"
+	auditPoliciesFile     = "walltime-policies-audit.yaml"
+	enforcePoliciesFile   = "walltime-policies-enforce.yaml"
+	alertmanagerFile      = "alertmanager-config.yaml"
+	overCapJobFile        = "job-over-cap-rejected.yaml"
+	defaultWalltimeFile   = "job-default-walltime.yaml"
+	deadlineExceptionFile = "job-deadline-exception.yaml"
+	propagatedSTSFile     = "notebook-statefulset-propagated.yaml"
+	kueueConfigFile       = "kueue-config.yaml"
 )
 
-// recipeKueueConfiguration embeds the in-tree Kueue Configuration type and adds
-// KEP 1A / v0.11+ top-level configuration fields used by the CERN NGT recipe
-// while preserving strict unknown-field rejection.
-type recipeKueueConfiguration struct {
-	configapi.Configuration      `json:",inline"`
-	FeatureGates                 map[string]bool       `json:"featureGates,omitempty"`
-	ManagedJobsNamespaceSelector *metav1.LabelSelector `json:"managedJobsNamespaceSelector,omitempty"`
+func newKueueConfigScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		configapi.AddToScheme,
+		corev1.AddToScheme,
+		batchv1.AddToScheme,
+		appsv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			return nil, fmt.Errorf("registering Kueue config scheme: %w", err)
+		}
+	}
+	return scheme, nil
+}
+
+// decodeKueueConfigurationStrict decodes and validates a Kueue v1beta1
+// Configuration document using the real pkg/config.Load loader (which enables
+// serializer.EnableStrict and runs Kueue's own config validation).
+func decodeKueueConfigurationStrict(doc []byte) (*configapi.Configuration, error) {
+	scheme, err := newKueueConfigScheme()
+	if err != nil {
+		return nil, err
+	}
+
+	tmpFile, err := os.CreateTemp("", "cern-ngt-kueue-config-*.yaml")
+	if err != nil {
+		return nil, fmt.Errorf("creating temp config file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err := tmpFile.Write(doc); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("writing temp config file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("closing temp config file: %w", err)
+	}
+
+	_, cfg, err := kueueconfig.Load(scheme, tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	return &cfg, nil
 }
 
 // kubeflowNotebook is a narrow, strictly-decoded representation of the
@@ -176,7 +227,7 @@ type sourcedObj[T any] struct {
 }
 
 type recipeBundle struct {
-	configs      []sourcedObj[*recipeKueueConfiguration]
+	configs      []sourcedObj[*configapi.Configuration]
 	namespaces   map[string]sourcedObj[*corev1.Namespace]
 	flavors      map[string]sourcedObj[*kueue.ResourceFlavor]
 	cohorts      map[string]sourcedObj[*kueuealpha.Cohort]
@@ -212,7 +263,7 @@ func newRecipeBundle() *recipeBundle {
 }
 
 func findRepoRoot() (string, error) {
-	_, thisFile, _, ok := runtime.Caller(0)
+	_, thisFile, _, ok := goruntime.Caller(0)
 	if !ok {
 		return "", errors.New("unable to determine caller path via runtime.Caller")
 	}
@@ -362,12 +413,12 @@ func decodeDocument(bundle *recipeBundle, file string, docIdx int, doc []byte) e
 	}
 
 	switch {
-	case (tm.APIVersion == configapi.GroupVersion.String() || tm.APIVersion == "config.kueue.x-k8s.io/v1beta2") && tm.Kind == "Configuration":
-		var cfg recipeKueueConfiguration
-		if err := yaml.UnmarshalStrict(doc, &cfg); err != nil {
+	case tm.APIVersion == configapi.GroupVersion.String() && tm.Kind == "Configuration":
+		cfg, err := decodeKueueConfigurationStrict(doc)
+		if err != nil {
 			return fmt.Errorf("%s[doc %d]: strict decode of Kueue Configuration failed: %w", file, docIdx, err)
 		}
-		bundle.configs = append(bundle.configs, sourcedObj[*recipeKueueConfiguration]{file: file, obj: &cfg})
+		bundle.configs = append(bundle.configs, sourcedObj[*configapi.Configuration]{file: file, obj: cfg})
 
 	case tm.APIVersion == "v1" && tm.Kind == "Namespace":
 		var ns corev1.Namespace

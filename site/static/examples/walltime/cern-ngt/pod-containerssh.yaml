@@ -5,9 +5,11 @@
 # Notes:
 # - Omit kueue.x-k8s.io/walltime to trigger the 24h (86400s) default from
 #   ngt-global-defaults.
-# - With LocalQueueDefaulting enabled in kueue-config.yaml, omitting
-#   kueue.x-k8s.io/queue-name automatically binds to the namespace's `default`
-#   LocalQueue.
+# - In Kueue v0.10 (manageJobsWithoutQueueName: false), workloads must set
+#   kueue.x-k8s.io/queue-name: default explicitly (as shown below). On Kueue
+#   v0.11+ with v1beta2 LocalQueueDefaulting enabled, omitting
+#   kueue.x-k8s.io/queue-name can bind automatically to the namespace's
+#   `default` LocalQueue.
 apiVersion: v1
 kind: Pod
 metadata:
