@@ -14,7 +14,7 @@ spec:
     name: ngt-cohort
   duration:
     defaultSeconds: 86400          # 24h default when walltime label is omitted
-    maxSeconds: 1209600            # 14d absolute cohort safety ceiling
+    maxSeconds: 604800             # 7d global cap (governs t4-gpu & CPU tiers)
     gracePeriodSeconds: 300        # 5m validating ceiling on Pod terminationGracePeriodSeconds
     warningLeadTimeSeconds: 3600   # 1h pre-expiry WalltimeExpiringSoon Event
 ---

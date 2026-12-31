@@ -36,6 +36,8 @@ spec: {}
 ---
 # Shared root Cohort governing global walltime defaults, grace period ceilings,
 # and pre-expiry warning lead times across all NGT hardware tiers.
+# Cohort is served exclusively under kueue.x-k8s.io/v1alpha1
+# (apis/kueue/v1alpha1/cohort_types.go; config/components/crd/bases/kueue.x-k8s.io_cohorts.yaml).
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: Cohort
 metadata:

@@ -2,14 +2,6 @@
 # Apply this file alongside legacy Kyverno policies and stop scripts to verify
 # decision parity via kueue_walltime_policy_decisions_total{mode="Audit"} and
 # [Audit] admission warnings before switching to walltime-policies-enforce.yaml.
-#
-# Hierarchy note:
-# - ngt-global-defaults (Cohort) sets the 24h default, 5m grace ceiling, 1h
-#   pre-expiry warning lead time, and 14d absolute cohort safety cap.
-# - ngt-t4-tier-cap (7d) and ngt-b300-tier-cap (3d) attach partition ceilings
-#   at the ClusterQueue tier so that qos-deadline-exception (overridePartitionMax:
-#   Allow) can legitimately override ClusterQueue caps up to 14d without being
-#   clamped by a tighter Cohort maxSeconds.
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: WalltimePolicy
 metadata:
@@ -21,7 +13,7 @@ spec:
     name: ngt-cohort
   duration:
     defaultSeconds: 86400          # 24h default when walltime label is omitted
-    maxSeconds: 1209600            # 14d absolute cohort safety ceiling
+    maxSeconds: 604800             # 7d global cap (governs t4-gpu & CPU tiers)
     gracePeriodSeconds: 300        # 5m validating ceiling on Pod terminationGracePeriodSeconds
     warningLeadTimeSeconds: 3600   # 1h pre-expiry WalltimeExpiringSoon Event
 ---
