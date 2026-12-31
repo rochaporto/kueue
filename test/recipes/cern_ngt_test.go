@@ -193,7 +193,7 @@ func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 			wantErrPart: "Audit/Enforce parity mismatch",
 		},
 		{
-			name: "missing Audit/Enforce policy counterpart detected",
+			name: "missing Audit vs Enforce policy counterpart detected",
 			mutate: func(t *testing.T, files map[string][]byte) {
 				mustReplace(t, files, "walltime-policies-enforce.yaml",
 					"name: ngt-b300-tier-cap",
