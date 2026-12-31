@@ -2517,6 +2517,14 @@ admission.resourceUsage contains the detailed information.</p>
 in Admitted state, in the previous <code>Admit</code> - <code>Evict</code> cycles.</p>
 </td>
 </tr>
+<tr><td><code>expiresAt</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>expiresAt holds the static RFC3339 timestamp at which an admitted workload's
+maximumExecutionTimeSeconds will elapse, computed once per Admitted transition.</p>
+</td>
+</tr>
 </tbody>
 </table>
   

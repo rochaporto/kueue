@@ -257,6 +257,12 @@ The currently supported features are:
 | `WorkloadResourceRequestsSummary`     | `false` | Alpha      | 0.9   |       |
 | `AdmissionCheckValidationRules`       | `false` | Deprecated | 0.9   | 0.9   |
 | `KeepQuotaForProvReqRetry`            | `false` | Deprecated | 0.9   | 0.9   |
+| `WalltimePolicy`                      | `false` | Alpha      | 0.10  |       |
+| `InFlightResourceTimeQuotas`          | `false` | Alpha      | 0.10  |       |
+
+{{% alert title="Note" color="primary" %}}
+`InFlightResourceTimeQuotas` depends on `WalltimePolicy` and fails closed when `WalltimePolicy` is disabled. To enable in-flight resource-time quotas, set both feature gates together: `--feature-gates=WalltimePolicy=true,InFlightResourceTimeQuotas=true`.
+{{% /alert %}}
 
 ## What's next
 

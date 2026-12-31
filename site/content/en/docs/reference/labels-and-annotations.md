@@ -71,6 +71,7 @@ Example: `kueue.x-k8s.io/max-exec-time-seconds: "120"`
 Used on: Kueue-managed Jobs.
 
 The value of this label is passed in the Job's Workload `spec.maximumExecutionTimeSeconds` and used by the [Maximum execution time](/docs/concepts/workload/#maximum-execution-time) feature.
+Mutually exclusive with [`kueue.x-k8s.io/walltime`](#kueuex-k8siowalltime).
 
 
 ### kueue.x-k8s.io/multikueue-origin
@@ -191,3 +192,53 @@ Example: `kueue.x-k8s.io/role-hash: "b54683bb"`
 Used on: [Plain Pods](/docs/tasks/run/plain_pods/).
 
 The annotation key is used as the name for a Workload podSet.
+
+
+### kueue.x-k8s.io/walltime
+
+Type: Label
+
+Example: `kueue.x-k8s.io/walltime: "2h30m"`
+
+Used on: Kueue-managed Jobs and [Workload](/docs/concepts/workload/).
+
+Requires the `WalltimePolicy` [feature gate](/docs/installation/#change-the-feature-gates-configuration) (`Alpha`).
+
+Specifies a human-readable maximum execution time duration that Kueue translates into integer seconds (`kueue.x-k8s.io/max-exec-time-seconds` on Jobs and `spec.maximumExecutionTimeSeconds` on Workloads).
+
+- **Duration syntax:** Must be a strictly positive combination of integer tokens using the unit suffixes `d` (days), `h` (hours), `m` (minutes), and `s` (seconds) in strictly descending order with no repeated units (for example, `"10h"`, `"3d"`, `"2h30m"`, `"45m"`, or `"90s"`). The total duration must be greater than `0` and at most `2147483647` seconds (`math.MaxInt32`). Empty strings, whitespace, explicit signs (`+`/`-`), fractional values (such as `"1.5h"`), unsupported or missing units (such as `"10w"`), duplicate or out-of-order units (such as `"30m1h"` or `"1h2h"`), and zero durations (such as `"0s"`) are rejected.
+- **Mutual exclusivity:** Cannot be set together with [`kueue.x-k8s.io/max-exec-time-seconds`](#kueuex-k8siomax-exec-time-seconds); objects specifying both labels are rejected at admission.
+- **Post-admission immutability:** Once a Job is unsuspended or its Workload is admitted, `kueue.x-k8s.io/walltime` (as well as `kueue.x-k8s.io/max-exec-time-seconds` and `Workload.spec.maximumExecutionTimeSeconds`) is immutable and cannot be modified or removed.
+
+
+### kueue.x-k8s.io/walltime-defaulted
+
+Type: Annotation
+
+Example: `kueue.x-k8s.io/walltime-defaulted: "14400"`
+
+Used on: Kueue-managed Jobs and [Workload](/docs/concepts/workload/).
+
+Controller-managed annotation written by Kueue's mutating webhooks when a `WalltimePolicy` in `Enforce` mode injects `duration.defaultSeconds`. Do not set or modify this annotation manually.
+
+
+### kueue.x-k8s.io/walltime-translated
+
+Type: Annotation
+
+Example: `kueue.x-k8s.io/walltime-translated: "9000"`
+
+Used on: Kueue-managed Jobs.
+
+Controller-managed annotation written by Kueue's mutating webhooks to record the integer-seconds value translated from `kueue.x-k8s.io/walltime` into `kueue.x-k8s.io/max-exec-time-seconds`. Do not set or modify this annotation manually.
+
+
+### kueue.x-k8s.io/walltime-warning-emitted-epoch
+
+Type: Annotation
+
+Example: `kueue.x-k8s.io/walltime-warning-emitted-epoch: "2026-12-31T10:00:00Z"`
+
+Used on: [Workload](/docs/concepts/workload/).
+
+Controller-managed annotation written by Kueue's Workload controller to record the RFC3339 `Admitted` transition timestamp for which a `WalltimeExpiringSoon` warning event was emitted so deduplication survives controller restarts. Do not set or modify this annotation manually.
