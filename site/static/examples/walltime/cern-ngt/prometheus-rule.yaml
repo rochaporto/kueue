@@ -1,0 +1,44 @@
+# Pre-expiry user warning, Audit-mode cutover parity monitoring, and
+# overlapping WalltimePolicy conflict alerting for CERN NGT.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ngt-walltime-pre-expiry
+  namespace: kueue-system
+spec:
+  groups:
+    - name: kueue.walltime
+      rules:
+        - alert: NGTSessionWalltimeExpiringSoon
+          expr: |
+            kueue_workload_walltime_remaining_seconds > 0
+            and kueue_workload_walltime_remaining_seconds <= 3600
+          for: 1m
+          labels:
+            severity: warning
+            channel: ngt-session-webhook
+          annotations:
+            summary: "Workload {{ $labels.namespace }}/{{ $labels.workload }} expires in {{ $value | humanizeDuration }}"
+            description: "Workload {{ $labels.workload }} in LocalQueue {{ $labels.localqueue }} (ClusterQueue {{ $labels.clusterqueue }}) has {{ $value | humanizeDuration }} remaining. Save notebook state or flush checkpoints before SIGTERM (5m grace period)."
+        - alert: NGTWalltimeAuditRejectionDetected
+          expr: |
+            sum by (policy, reason) (
+              increase(kueue_walltime_policy_decisions_total{mode="Audit",action=~"reject|audit|deny"}[15m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: info
+            channel: ngt-platform-ops
+          annotations:
+            summary: "Audit-mode walltime rejection recorded on {{ $labels.policy }} ({{ $labels.reason }})"
+            description: "WalltimePolicy {{ $labels.policy }} recorded Audit-mode findings for reason {{ $labels.reason }} over the last 15m. Compare against legacy Kyverno/stop-script logs before switching enforcementMode to Enforce."
+        - alert: NGTWalltimePolicyConflict
+          expr: |
+            increase(kueue_walltime_policy_decisions_total{action=~"conflict|deny",reason="PolicyConflict"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+            channel: ngt-platform-ops
+          annotations:
+            summary: "Overlapping WalltimePolicy conflict detected on {{ $labels.policy }}"
+            description: "WalltimePolicy {{ $labels.policy }} recorded a PolicyConflict in {{ $labels.mode }} mode. Resolve overlapping targetRef/targetSelector bindings before workloads are denied under Enforce."

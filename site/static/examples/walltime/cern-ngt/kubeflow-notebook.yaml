@@ -1,0 +1,34 @@
+# Kubeflow Notebook manifest illustrating the zero-patch 24h default enforcement path.
+#
+# Label-propagation caveat (upstream kubeflow/kubeflow notebook-controller):
+#   Standard notebook-controller creates a child apps/v1 StatefulSet in ngt-alice
+#   without copying arbitrary Notebook.metadata.labels (such as kueue.x-k8s.io/walltime).
+#   - Default 24h path (zero Kubeflow patches): enable Kueue's pod + statefulset
+#     integrations (with LocalQueueDefaulting on Kueue v0.11+ / v1beta2, or a queue-name
+#     label on the child StatefulSet) so ngt-global-defaults automatically injects the 24h
+#     default and enforces the 7d cap on every Notebook's child StatefulSet.
+#   - Custom per-Notebook durations: propagate kueue.x-k8s.io/* labels onto the child
+#     StatefulSet until upstream notebook-controller supports label propagation.
+#
+# Always set terminationGracePeriodSeconds: 300 in the Pod template because
+# WalltimePolicy.spec.duration.gracePeriodSeconds is a validating ceiling only
+# and never mutates PodSpecs.
+apiVersion: kubeflow.org/v1
+kind: Notebook
+metadata:
+  name: notebook-alice-01
+  namespace: ngt-alice
+spec:
+  template:
+    spec:
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: notebook
+          image: kubeflownotebookswg/jupyter-scipy:v1.8.0
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"

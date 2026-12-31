@@ -1,0 +1,83 @@
+# Hardware-tier queue topology under shared ngt-cohort:
+#   - t4-gpu ClusterQueue  (7d partition cap via ngt-t4-tier-cap)
+#   - b300-gpu ClusterQueue (3d partition cap via ngt-b300-tier-cap)
+#   - default LocalQueue in ngt-alice targeting t4-gpu
+#   - b300-queue LocalQueue in ngt-alice targeting b300-gpu
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: Cohort
+metadata:
+  name: ngt-cohort
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: t4-gpu
+spec:
+  nodeLabels:
+    accelerator: nvidia-tesla-t4
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: b300-gpu
+spec:
+  nodeLabels:
+    accelerator: nvidia-b300
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: t4-gpu
+spec:
+  cohort: ngt-cohort
+  namespaceSelector:
+    matchLabels:
+      ngt-managed: "true"
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: t4-gpu
+          resources:
+            - name: cpu
+              nominalQuota: "64"
+            - name: memory
+              nominalQuota: 256Gi
+            - name: nvidia.com/gpu
+              nominalQuota: "16"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: b300-gpu
+spec:
+  cohort: ngt-cohort
+  namespaceSelector:
+    matchLabels:
+      ngt-managed: "true"
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: b300-gpu
+          resources:
+            - name: cpu
+              nominalQuota: "64"
+            - name: memory
+              nominalQuota: 512Gi
+            - name: nvidia.com/gpu
+              nominalQuota: "8"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: default
+  namespace: ngt-alice
+spec:
+  clusterQueue: t4-gpu
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: b300-queue
+  namespace: ngt-alice
+spec:
+  clusterQueue: b300-gpu

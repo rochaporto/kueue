@@ -1,0 +1,41 @@
+# Least-privilege RBAC restricting mutation of WalltimePolicy and
+# WorkloadPriorityClass objects to platform administrators.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kueue-walltime-policy-admin
+  labels:
+    rbac.kueue.x-k8s.io/batch-admin: "true"
+rules:
+  - apiGroups:
+      - kueue.x-k8s.io
+    resources:
+      - walltimepolicies
+      - workloadpriorityclasses
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - kueue.x-k8s.io
+    resources:
+      - walltimepolicies/status
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kueue-walltime-policy-admin-binding
+subjects:
+  - kind: Group
+    name: platform-admins@example.com
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: kueue-walltime-policy-admin
+  apiGroup: rbac.authorization.k8s.io

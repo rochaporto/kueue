@@ -1,0 +1,52 @@
+# Planned deadline-exception QoS tier (14d cap via ngt-deadline-exception-qos)
+# paired with a fail-closed native Kubernetes ValidatingAdmissionPolicy guard
+# so researchers cannot self-escalate beyond 3d/7d without admin approval.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: WorkloadPriorityClass
+metadata:
+  name: qos-deadline-exception
+value: 1000
+description: "Admin-authorized 14d walltime exception for deadline runs"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ngt-guard-deadline-exception-qos
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["statefulsets"]
+  validations:
+    - expression: >-
+        !(has(object.metadata.labels) &&
+          'kueue.x-k8s.io/priority-class' in object.metadata.labels &&
+          object.metadata.labels['kueue.x-k8s.io/priority-class'] == 'qos-deadline-exception') ||
+        (has(namespaceObject.metadata.labels) &&
+          'ngt.cern.ch/deadline-exception-allowed' in namespaceObject.metadata.labels &&
+          namespaceObject.metadata.labels['ngt.cern.ch/deadline-exception-allowed'] == 'true')
+      message: "qos-deadline-exception requires an admin-approved namespace (ngt.cern.ch/deadline-exception-allowed=true)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ngt-guard-deadline-exception-qos-binding
+spec:
+  policyName: ngt-guard-deadline-exception-qos
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        ngt-managed: "true"

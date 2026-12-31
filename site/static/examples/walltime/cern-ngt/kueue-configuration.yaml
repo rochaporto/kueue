@@ -1,0 +1,26 @@
+# Kueue controller manager configuration for the CERN NGT walltime recipe.
+#
+# Enable the Alpha WalltimePolicy feature gate via the manager container flag:
+#   --feature-gates=WalltimePolicy=true
+#
+# Scope plain Pod and StatefulSet management strictly to namespaces labeled
+# ngt-managed: "true" so kube-system, kueue-system, and Kubeflow control-plane
+# pods are never intercepted or suspended.
+#
+# Note: On Kueue v0.10 (config.kueue.x-k8s.io/v1beta1), namespace opt-in for
+# Pod/StatefulSet integrations is configured via integrations.podOptions.namespaceSelector
+# and the framework name is "statefulset". On newer upstream releases (v0.11+ / v1beta2),
+# managedJobsNamespaceSelector generalizes namespace opt-in across all frameworks and
+# LocalQueueDefaulting auto-assigns the "default" LocalQueue when queue-name is omitted.
+apiVersion: config.kueue.x-k8s.io/v1beta1
+kind: Configuration
+namespace: kueue-system
+integrations:
+  frameworks:
+    - "batch/job"
+    - "pod"
+    - "statefulset"
+  podOptions:
+    namespaceSelector:
+      matchLabels:
+        ngt-managed: "true"

@@ -1,0 +1,44 @@
+# Generic Alertmanager configuration routing pre-expiry session warnings
+# (channel=ngt-session-webhook) and platform cutover/conflict alerts
+# (channel=ngt-platform-ops) to webhook, Slack, or email receivers.
+# Replace placeholder endpoints and credentials via your cluster secret store.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: platform-ops-alerts
+  group_by: ["alertname", "namespace", "workload"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  routes:
+    - matchers:
+        - channel="ngt-session-webhook"
+      receiver: session-expiry-notifier
+      repeat_interval: 30m
+    - matchers:
+        - channel="ngt-platform-ops"
+      receiver: platform-ops-alerts
+
+receivers:
+  - name: session-expiry-notifier
+    webhook_configs:
+      - url: "https://notifications.example.com/webhooks/walltime-expiry"
+        send_resolved: false
+    slack_configs:
+      - api_url_file: "/etc/alertmanager/secrets/slack-webhook-url"
+        channel: "#compute-sessions"
+        title: '{{ .CommonAnnotations.summary }}'
+        text: '{{ .CommonAnnotations.description }}'
+        send_resolved: false
+    email_configs:
+      - to: "researchers@example.com"
+        from: "alertmanager@example.com"
+        smarthost: "smtp.example.com:587"
+        require_tls: true
+        send_resolved: false
+
+  - name: platform-ops-alerts
+    webhook_configs:
+      - url: "https://ops.example.com/webhooks/kueue-walltime"
+        send_resolved: true

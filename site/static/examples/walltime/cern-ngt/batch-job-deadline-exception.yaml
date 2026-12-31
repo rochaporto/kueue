@@ -1,0 +1,33 @@
+# Planned deadline-exception Batch Job requesting 10d on b300-queue via
+# qos-deadline-exception (overridePartitionMax: Allow, 14d ceiling).
+#
+# Guarded by ValidatingAdmissionPolicy ngt-guard-deadline-exception-qos:
+#   - Denied in standard ngt-managed namespaces.
+#   - Allowed only after an admin labels Namespace/ngt-alice with
+#     ngt.cern.ch/deadline-exception-allowed: "true".
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hlt-deadline-run-01
+  namespace: ngt-alice
+  labels:
+    kueue.x-k8s.io/queue-name: b300-queue
+    kueue.x-k8s.io/priority-class: qos-deadline-exception
+    kueue.x-k8s.io/walltime: "10d"
+spec:
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: trainer
+          image: registry.k8s.io/busybox:1.27.2
+          command: ["sh", "-c", "sleep 60"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+              nvidia.com/gpu: "4"
+            limits:
+              nvidia.com/gpu: "4"

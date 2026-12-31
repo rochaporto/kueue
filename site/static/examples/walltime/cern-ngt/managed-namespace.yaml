@@ -1,0 +1,12 @@
+# Managed user namespace opting into Kueue Pod/StatefulSet management and
+# NGT ClusterQueue selection via ngt-managed: "true".
+#
+# To authorize the 14d qos-deadline-exception tier for a specific deadline run,
+# a cluster admin explicitly adds:
+#   ngt.cern.ch/deadline-exception-allowed: "true"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ngt-alice
+  labels:
+    ngt-managed: "true"

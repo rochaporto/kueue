@@ -1,0 +1,38 @@
+# Kind-verifiable apps/v1 StatefulSet equivalent of the child StatefulSet generated
+# by Kubeflow's notebook-controller for notebook-alice-01.
+#
+# Omits kueue.x-k8s.io/walltime to exercise the 24h (86400s) default injection path
+# via Kueue's statefulset webhook and ngt-global-defaults without requiring Kubeflow CRDs.
+# Kueue's StatefulSet mutating webhook injects kueue.x-k8s.io/max-exec-time-seconds: "86400"
+# and propagates it into spec.template.metadata.labels for the managed PodGroup Workload.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: notebook-alice-01
+  namespace: ngt-alice
+  labels:
+    app: notebook-alice-01
+    kueue.x-k8s.io/queue-name: default
+spec:
+  replicas: 1
+  serviceName: notebook-alice-01
+  selector:
+    matchLabels:
+      app: notebook-alice-01
+  template:
+    metadata:
+      labels:
+        app: notebook-alice-01
+    spec:
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: notebook
+          image: registry.k8s.io/busybox:1.27.2
+          command: ["sh", "-c", "sleep 300"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
