@@ -19,9 +19,17 @@ jobs:
             exit 1
           fi
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          set -euo pipefail
+          export GOTMPDIR="$HOME/.cache/go-tmp"
+          mkdir -p "$GOTMPDIR"
+          go vet ./...
       - name: Build Kueue manager
-        run: make build
+        run: |
+          set -euo pipefail
+          export GOTMPDIR="$HOME/.cache/go-tmp"
+          mkdir -p "$GOTMPDIR"
+          make build
 
   unit:
     name: Unit Tests
@@ -30,6 +38,8 @@ jobs:
       - name: Run Go unit tests with race detector
         run: |
           set -euo pipefail
+          export GOTMPDIR="$HOME/.cache/go-tmp"
+          mkdir -p "$GOTMPDIR"
           pkgs=$(go list ./... | grep -v '/test/')
           go test -race $pkgs
 
@@ -40,6 +50,8 @@ jobs:
       - name: Run WalltimePolicy and webhook envtest suites (offline)
         run: |
           set -euo pipefail
+          export GOTMPDIR="$HOME/.cache/go-tmp"
           export KUBEBUILDER_ASSETS=/usr/local/kubebuilder/bin
+          mkdir -p "$GOTMPDIR"
           ls -la "$KUBEBUILDER_ASSETS"
           go test -v -race -count=1 ./test/integration/walltimepolicy/... ./test/integration/walltimewebhooks/...
