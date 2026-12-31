@@ -178,6 +178,6 @@ For bounded admitted Workloads, Kueue stamps the computed UTC expiry timestamp i
 ## What's next
 
 - Learn about [workload priority class](/docs/concepts/workload_priority_class).
-- Learn about [Walltime Policy](/docs/concepts/walltime_policy/) and how to [run workloads with walltime](/docs/tasks/run/run_with_walltime/).
+- Learn about [Walltime Policy](/docs/concepts/walltime_policy/), how to [run workloads with walltime](/docs/tasks/run/run_with_walltime/), and the end-to-end [CERN NGT Walltime Recipe](/docs/tasks/manage/recipes/cern_ngt_walltime/).
 - Learn how to [run jobs](/docs/tasks/run/jobs)
 - Read the [API reference](/docs/reference/kueue.v1beta1/#kueue-x-k8s-io-v1beta1-Workload) for `Workload`

@@ -239,6 +239,7 @@ If a newly enforced policy causes unexpected rejections or scheduling holds, rol
 
 ## What's next
 
+- Follow the end-to-end [CERN NGT Walltime Recipe](/docs/tasks/manage/recipes/cern_ngt_walltime/) for a complete mixed-workload rollout (`Job`, ContainerSSH `Pod`, and Kubeflow `Notebook`) with hardware-tier `ClusterQueue`s, a `ValidatingAdmissionPolicy` exception guard, and a phased Kyverno-to-Kueue cutover playbook.
 - Learn more about policy hierarchy, composition rules, and Slurm parity in [Walltime Policy concepts](/docs/concepts/walltime_policy/).
 - Share [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) with cluster users for runnable `Job`, `JobSet`, `Pod`, and `StatefulSet` examples and checkpointing guidance.
 - Configure least-privilege RBAC for `walltimepolicies` in [Setup RBAC](/docs/tasks/manage/rbac/#giving-permissions-for-walltimepolicies).
