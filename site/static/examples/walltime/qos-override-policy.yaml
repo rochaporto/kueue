@@ -1,0 +1,15 @@
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: WalltimePolicy
+metadata:
+  name: qos-long-running-training
+spec:
+  enforcementMode: Enforce
+  targetRef:
+    kind: WorkloadPriorityClass
+    name: long-running-training
+  duration:
+    defaultSeconds: 43200          # 12h
+    maxSeconds: 604800             # 7d (overrides ClusterQueue maxSeconds)
+    gracePeriodSeconds: 300        # 5m validating ceiling
+    warningLeadTimeSeconds: 3600   # 1h pre-expiry warning
+    overridePartitionMax: Allow

@@ -1,0 +1,33 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kueue-walltime-alerts
+  namespace: kueue-system
+spec:
+  groups:
+    - name: kueue.walltime.rules
+      rules:
+        - alert: KueueWorkloadWalltimeExpiringSoon
+          expr: kueue_workload_walltime_remaining_seconds > 0 and kueue_workload_walltime_remaining_seconds < 1800
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Kueue workload {{ $labels.namespace }}/{{ $labels.workload }} is nearing walltime expiry"
+            description: "Workload {{ $labels.workload }} in LocalQueue {{ $labels.localqueue }} (ClusterQueue {{ $labels.clusterqueue }}) has {{ $value | humanizeDuration }} of walltime remaining."
+        - alert: KueueWalltimePolicyConflict
+          expr: increase(kueue_walltime_policy_decisions_total{action="conflict",reason="PolicyConflict"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Overlapping WalltimePolicy conflict detected on {{ $labels.policy }}"
+            description: "WalltimePolicy {{ $labels.policy }} recorded a PolicyConflict in {{ $labels.mode }} mode; resolve overlapping targets before workloads are denied."
+        - alert: KueueWalltimeInFlightHoldSpike
+          expr: increase(kueue_walltime_policy_decisions_total{action="in_flight_hold",reason="InFlightWalltimeLimitExceeded"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workloads held by WalltimePolicy inFlightLimit on {{ $labels.policy }}"
+            description: "WalltimePolicy {{ $labels.policy }} ({{ $labels.mode }} mode) recorded in-flight resource-time holds over the last 15 minutes; inspect kueue_walltime_inflight_committed_resource_seconds by scope_kind, scope_name, and resource."

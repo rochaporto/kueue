@@ -1,0 +1,30 @@
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  generateName: sample-walltime-jobset-
+  labels:
+    kueue.x-k8s.io/queue-name: user-queue
+    kueue.x-k8s.io/priority-class: long-running-training
+    kueue.x-k8s.io/walltime: "36h"
+spec:
+  suspend: true
+  replicatedJobs:
+    - name: workers
+      replicas: 2
+      template:
+        spec:
+          parallelism: 2
+          completions: 2
+          backoffLimit: 0
+          template:
+            spec:
+              terminationGracePeriodSeconds: 180
+              containers:
+                - name: worker
+                  image: registry.k8s.io/busybox:1.27.2
+                  command: ["sh", "-c", "sleep 60"]
+                  resources:
+                    requests:
+                      cpu: "1"
+                      memory: 200Mi
+              restartPolicy: Never
