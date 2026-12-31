@@ -5,7 +5,7 @@
 # Notes:
 # - Omit kueue.x-k8s.io/walltime to trigger the 24h (86400s) default from
 #   ngt-global-defaults.
-# - On Kueue releases with LocalQueueDefaulting enabled, omitting
+# - With LocalQueueDefaulting enabled in kueue-config.yaml, omitting
 #   kueue.x-k8s.io/queue-name automatically binds to the namespace's `default`
 #   LocalQueue.
 apiVersion: v1
