@@ -77,3 +77,7 @@ You can create the StatefulSet using the following command:
 ```sh
 kubectl create -f sample-statefulset.yaml
 ```
+
+{{% alert title="Note" color="primary" %}}
+To bound a StatefulSet's execution time by setting `kueue.x-k8s.io/walltime` on `StatefulSet.metadata.labels` and configuring `spec.template.spec.terminationGracePeriodSeconds`, see [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) and [Walltime Policy](/docs/concepts/walltime_policy/).
+{{% /alert %}}

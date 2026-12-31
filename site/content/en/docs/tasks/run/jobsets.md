@@ -132,5 +132,9 @@ You can run this JobSet with the following commands:
 kubectl create -f jobset-sample.yaml
 ```
 
+{{% alert title="Note" color="primary" %}}
+To bound a JobSet's execution time with `kueue.x-k8s.io/walltime` (including QoS partition-max overrides via `WorkloadPriorityClass`) and handle pre-expiry checkpointing, see [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) and [Walltime Policy](/docs/concepts/walltime_policy/).
+{{% /alert %}}
+
 ## Multikueue
 Check [the Multikueue](docs/tasks/run/multikueue) for details on running Jobsets in MultiKueue environment.

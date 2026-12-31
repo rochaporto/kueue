@@ -169,12 +169,15 @@ Once deactivated, the accumulated time spent as active in previous "Admit/Evict"
 
 If `maximumExecutionTimeSeconds` is not specified, the workload has no execution time limit.
 
-You can configure the `maximumExecutionTimeSeconds` of the Workload associated with any supported Kueue Job by specifying the desired value as `kueue.x-k8s.io/max-exec-time-seconds` label of the job. 
+You can configure the `maximumExecutionTimeSeconds` of the Workload associated with any supported Kueue Job by specifying the desired value as `kueue.x-k8s.io/max-exec-time-seconds` label of the job.
 
+When the `WalltimePolicy` (`Alpha`, `v0.10`) [feature gate](/docs/installation/#change-the-feature-gates-configuration) is enabled, you can instead specify human-readable durations (such as `"2h30m"` or `"3d"`) via the [`kueue.x-k8s.io/walltime`](/docs/reference/labels-and-annotations/#kueuex-k8siowalltime) label, which Kueue translates to `spec.maximumExecutionTimeSeconds` and validates against applicable [Walltime Policies](/docs/concepts/walltime_policy/). The `kueue.x-k8s.io/walltime` and `kueue.x-k8s.io/max-exec-time-seconds` labels are **mutually exclusive**—setting both on the same object is rejected at admission.
 
+For bounded admitted Workloads, Kueue stamps the computed UTC expiry timestamp in `status.expiresAt` (recomputed across preemption and re-admission, and cleared on eviction or completion) and, when a policy configures `duration.warningLeadTimeSeconds`, emits a deduplicated `WalltimeExpiringSoon` Warning Event before expiry. See [Walltime Policy](/docs/concepts/walltime_policy/) and [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) for details and runnable examples.
 
 ## What's next
 
 - Learn about [workload priority class](/docs/concepts/workload_priority_class).
+- Learn about [Walltime Policy](/docs/concepts/walltime_policy/) and how to [run workloads with walltime](/docs/tasks/run/run_with_walltime/).
 - Learn how to [run jobs](/docs/tasks/run/jobs)
 - Read the [API reference](/docs/reference/kueue.v1beta1/#kueue-x-k8s-io-v1beta1-Workload) for `Workload`

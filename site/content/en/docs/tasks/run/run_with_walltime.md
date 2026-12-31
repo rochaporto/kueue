@@ -42,7 +42,7 @@ Check the `LocalQueue` objects available in your namespace:
 kubectl get localqueues
 ```
 
-If your cluster grants you read-only access to `WalltimePolicy` objects, you can
+If your cluster grants you [read-only access to `WalltimePolicy` objects](/docs/tasks/manage/rbac/#viewing-walltimepolicies-batch-user), you can
 also inspect active policy ceilings (`kubectl get wp` / `kubectl describe walltimepolicy`).
 
 ## Requesting walltime (`kueue.x-k8s.io/walltime`)
@@ -105,7 +105,7 @@ If you omit `kueue.x-k8s.io/walltime` (and `kueue.x-k8s.io/max-exec-time-seconds
   non-blocking `[Audit]` warning showing what `Enforce` mode would apply:
 
   ```text
-  Warning: [Audit] no walltime specified; policy standard-tenant-queues would apply default 4h (14400s) under Enforce mode.
+  Warning: [Audit] no walltime specified; policy cluster-queue-audit would apply default 4h (14400s) under Enforce mode.
   ```
 
 ### Post-admission immutability and QoS overrides
