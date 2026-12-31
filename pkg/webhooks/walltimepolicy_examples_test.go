@@ -151,6 +151,7 @@ func TestWalltimeExamples(t *testing.T) {
 				if len(rule.Spec.Groups) == 0 {
 					t.Fatal("PrometheusRule spec.groups must be non-empty")
 				}
+				foundConflictAlert := false
 				for _, g := range rule.Spec.Groups {
 					if g.Name == "" || len(g.Rules) == 0 {
 						t.Errorf("group %q must have non-empty name and rules", g.Name)
@@ -162,7 +163,16 @@ func TestWalltimeExamples(t *testing.T) {
 						if !containsAny(r.Expr, verifiedMetrics) {
 							t.Errorf("alert %q expr %q does not reference a verified walltime metric %v", r.Alert, r.Expr, verifiedMetrics)
 						}
+						if r.Alert == "KueueWalltimePolicyConflict" {
+							foundConflictAlert = true
+							if !strings.Contains(r.Expr, `action=~"conflict|deny"`) {
+								t.Errorf("alert %q expr %q must match both conflict and deny actions via action=~\"conflict|deny\"", r.Alert, r.Expr)
+							}
+						}
 					}
+				}
+				if !foundConflictAlert {
+					t.Error("alert-rule.yaml must define KueueWalltimePolicyConflict alert")
 				}
 			default:
 				t.Fatalf("unhandled example file %s", name)

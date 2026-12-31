@@ -16,7 +16,7 @@ spec:
             summary: "Kueue workload {{ $labels.namespace }}/{{ $labels.workload }} is nearing walltime expiry"
             description: "Workload {{ $labels.workload }} in LocalQueue {{ $labels.localqueue }} (ClusterQueue {{ $labels.clusterqueue }}) has {{ $value | humanizeDuration }} of walltime remaining."
         - alert: KueueWalltimePolicyConflict
-          expr: increase(kueue_walltime_policy_decisions_total{action="conflict",reason="PolicyConflict"}[5m]) > 0
+          expr: increase(kueue_walltime_policy_decisions_total{action=~"conflict|deny",reason="PolicyConflict"}[5m]) > 0
           for: 1m
           labels:
             severity: critical
