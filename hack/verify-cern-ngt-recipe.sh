@@ -411,8 +411,8 @@ verify_required_sections_and_tokens() {
   done
 
   local required_tokens=(
-    "managedJobsNamespaceSelector"
-    "LocalQueueDefaulting"
+    "podOptions"
+    "ngt-managed"
     "WalltimePolicy"
     "enforcementMode: Audit"
     "enforcementMode: Enforce"
@@ -503,7 +503,7 @@ resolve_cluster_context() {
         local clusters
         clusters="$(kind get clusters 2>/dev/null || true)"
         if ! printf '%s\n' "${clusters}" | grep -Fxq -- "${KIND_CLUSTER}"; then
-          log_fail "Kind cluster '${KIND_CLUSTER}' not found. Create it first (e.g. 'kind create cluster --name ${KIND_CLUSTER} --config hack/kind-cluster.yaml') and install Kueue with WalltimePolicy=true,LocalQueueDefaulting=true."
+          log_fail "Kind cluster '${KIND_CLUSTER}' not found. Create it first (e.g. 'kind create cluster --name ${KIND_CLUSTER} --config hack/kind-cluster.yaml') and install Kueue with WalltimePolicy=true."
           return 1
         fi
       fi
@@ -680,11 +680,9 @@ run_cluster_verification() {
 
   log_info "Authorizing namespace for 14d deadline exception run and verifying admission..."
   kubectl_cmd label namespace ngt-alice ngt.cern.ch/deadline-exception-allowed=true --overwrite
-  kubectl_cmd patch walltimepolicy ngt-global-defaults --type=merge -p '{"spec":{"duration":{"maxSeconds":1209600}}}'
   kubectl_cmd apply -f "${MANIFESTS_DIR}/job-deadline-exception.yaml"
   wait_for_workload_max_exec "ngt-alice" "job-hlt-deadline-run-14d-" "1209600"
   kubectl_cmd label namespace ngt-alice ngt.cern.ch/deadline-exception-allowed-
-  kubectl_cmd apply -f "${MANIFESTS_DIR}/walltime-policies-enforce.yaml"
 
   log_info "Verifying ContainerSSH Pod and propagated Notebook StatefulSet..."
   kubectl_cmd apply -f "${MANIFESTS_DIR}/pod-containerssh.yaml"
