@@ -5,10 +5,15 @@
 #
 # Hierarchy design note:
 #   overridePartitionMax: Allow (Slurm OverPartQOS) excludes ClusterQueue maxSeconds
-#   but NOT Cohort maxSeconds. Therefore, ngt-global-defaults sets the 24h default,
-#   5m grace ceiling, 1h warning lead time, and 14d hard cohort ceiling, while the
-#   t4-gpu (7d) and b300-gpu (3d) ClusterQueue policies enforce per-tier caps that
-#   qos-deadline-exception may override up to 14d.
+#   but NOT Cohort maxSeconds. Therefore:
+#   - ngt-global-defaults (Cohort/ngt-cohort) sets the 24h default, 5m grace ceiling,
+#     1h warning lead time, and 14d hard cohort ceiling.
+#   - ngt-t4-tier-cap matches all ClusterQueues where ngt-tier NotIn ["b300"] (covering
+#     t4-gpu and any newly added standard ClusterQueue) with the 7d (604800s) cap.
+#   - ngt-b300-tier-cap targets ClusterQueue/b300-gpu (labeled ngt-tier: b300) with
+#     the tighter 3d (259200s) cap, with zero overlap against ngt-t4-tier-cap.
+#   - ngt-deadline-exception-qos (overridePartitionMax: Allow) may override either
+#     ClusterQueue cap up to the 14d (1209600s) ceiling.
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: WalltimePolicy
 metadata:
@@ -30,11 +35,16 @@ metadata:
   name: ngt-t4-tier-cap
 spec:
   enforcementMode: Enforce
-  targetRef:
+  targetSelector:
     kind: ClusterQueue
-    name: t4-gpu
+    labelSelector:
+      matchExpressions:
+        - key: ngt-tier
+          operator: NotIn
+          values:
+            - b300
   duration:
-    maxSeconds: 604800             # 7d cap for standard T4 GPU & CPU workloads
+    maxSeconds: 604800             # 7d cap for t4-gpu and all non-b300 ClusterQueues
 ---
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: WalltimePolicy

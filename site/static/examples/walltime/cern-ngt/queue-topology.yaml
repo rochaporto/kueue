@@ -1,6 +1,6 @@
 # Hardware-tier queue topology under shared ngt-cohort:
-#   - t4-gpu ClusterQueue  (7d partition cap via ngt-t4-tier-cap)
-#   - b300-gpu ClusterQueue (3d partition cap via ngt-b300-tier-cap)
+#   - t4-gpu ClusterQueue   (7d partition cap via ngt-t4-tier-cap targetSelector: ngt-tier NotIn [b300])
+#   - b300-gpu ClusterQueue (labeled ngt-tier: b300; 3d partition cap via ngt-b300-tier-cap)
 #   - default LocalQueue in ngt-alice targeting t4-gpu
 #   - b300-queue LocalQueue in ngt-alice targeting b300-gpu
 apiVersion: kueue.x-k8s.io/v1alpha1
@@ -49,6 +49,8 @@ apiVersion: kueue.x-k8s.io/v1beta1
 kind: ClusterQueue
 metadata:
   name: b300-gpu
+  labels:
+    ngt-tier: b300
 spec:
   cohort: ngt-cohort
   namespaceSelector:

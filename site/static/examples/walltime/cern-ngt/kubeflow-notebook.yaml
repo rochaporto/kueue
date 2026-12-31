@@ -1,13 +1,18 @@
-# Kubeflow Notebook manifest illustrating the zero-patch 24h default enforcement path.
+# Kubeflow Notebook manifest illustrating the 24h default walltime enforcement path
+# and the upstream notebook-controller label-propagation caveat.
 #
 # Label-propagation caveat (upstream kubeflow/kubeflow notebook-controller):
 #   Standard notebook-controller creates a child apps/v1 StatefulSet in ngt-alice
-#   without copying arbitrary Notebook.metadata.labels (such as kueue.x-k8s.io/walltime).
-#   - Default 24h path (zero Kubeflow patches): enable Kueue's pod + statefulset
-#     integrations (with LocalQueueDefaulting on Kueue v0.11+ / v1beta2, or a queue-name
-#     label on the child StatefulSet) so ngt-global-defaults automatically injects the 24h
-#     default and enforces the 7d cap on every Notebook's child StatefulSet.
-#   - Custom per-Notebook durations: propagate kueue.x-k8s.io/* labels onto the child
+#   without copying arbitrary Notebook.metadata.labels (such as kueue.x-k8s.io/queue-name
+#   or kueue.x-k8s.io/walltime).
+#   - On Kueue v0.10 (config.kueue.x-k8s.io/v1beta1), LocalQueueDefaulting is not yet
+#     available, so kueue.x-k8s.io/queue-name: default must be propagated onto the child
+#     StatefulSet (see notebook-statefulset.yaml) for Kueue's statefulset webhook and
+#     ngt-global-defaults to inject the 24h default and enforce the 7d cap.
+#   - On Kueue v0.11+ (v1beta2) with LocalQueueDefaulting enabled, the child StatefulSet
+#     automatically binds to the namespace's default LocalQueue without propagating
+#     queue-name.
+#   - Custom per-Notebook durations: propagate kueue.x-k8s.io/walltime onto the child
 #     StatefulSet until upstream notebook-controller supports label propagation.
 #
 # Always set terminationGracePeriodSeconds: 300 in the Pod template because
