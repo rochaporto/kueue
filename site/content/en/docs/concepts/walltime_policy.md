@@ -174,7 +174,7 @@ For operators familiar with Slurm partitions, QOS, and TRES time limits, the tab
 ## What's next?
 
 - Enable the `WalltimePolicy` and `InFlightResourceTimeQuotas` [feature gates](/docs/installation/#change-the-feature-gates-configuration).
-- For cluster administrators, follow [Setup Walltime Policies](/docs/tasks/manage/setup_walltime_policy/) to roll out policies from `Audit` to `Enforce`, configure `inFlightLimit`, and deploy Alertmanager rules, and configure least-privilege permissions in [Setup RBAC](/docs/tasks/manage/rbac/#giving-permissions-for-walltimepolicies).
+- For cluster administrators, follow [Setup Walltime Policies](/docs/tasks/manage/setup_walltime_policy/) to roll out policies from `Audit` to `Enforce`, configure `inFlightLimit`, and deploy Alertmanager rules, review the end-to-end [CERN NGT Walltime Recipe](/docs/tasks/manage/recipes/cern_ngt_walltime/), and configure least-privilege permissions in [Setup RBAC](/docs/tasks/manage/rbac/#giving-permissions-for-walltimepolicies).
 - For workload users, follow [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) for runnable `Job`, `JobSet`, `Pod`, and `StatefulSet` examples, checkpointing guidance, and diagnostics.
 - Read the [v1alpha1 API reference](/docs/reference/kueue-alpha.v1alpha1/#kueue-x-k8s-io-v1alpha1-WalltimePolicy) for `WalltimePolicy`.
 - Review the [`kueue.x-k8s.io/walltime` label reference](/docs/reference/labels-and-annotations/#kueuex-k8siowalltime) and [walltime Prometheus metrics](/docs/reference/metrics/#walltime-policy).

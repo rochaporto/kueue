@@ -430,7 +430,7 @@ How to act on `InFlightWalltimeLimitExceeded`:
 ## What's next
 
 - Learn how policy hierarchy, precedence, and in-flight quotas work in [Walltime Policy concepts](/docs/concepts/walltime_policy/).
-- For cluster administrators, follow [Setup Walltime Policies](/docs/tasks/manage/setup_walltime_policy/) to configure `Audit`-to-`Enforce` rollouts and alerting.
+- For cluster administrators, follow [Setup Walltime Policies](/docs/tasks/manage/setup_walltime_policy/) to configure `Audit`-to-`Enforce` rollouts and alerting, or see the end-to-end [CERN NGT Walltime Recipe](/docs/tasks/manage/recipes/cern_ngt_walltime/) for mixed `Job`, ContainerSSH `Pod`, and Kubeflow `Notebook` clusters.
 - Read the [`kueue.x-k8s.io/walltime` label reference](/docs/reference/labels-and-annotations/#kueuex-k8siowalltime).
 - Review the [`WalltimePolicy` v1alpha1 API reference](/docs/reference/kueue-alpha.v1alpha1/#kueue-x-k8s-io-v1alpha1-WalltimePolicy).
 - Learn about [Workload maximum execution time](/docs/concepts/workload/#maximum-execution-time) and [Workload Priority Classes](/docs/concepts/workload_priority_class/).
