@@ -1,0 +1,23 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: sample-walltime-job-
+  labels:
+    kueue.x-k8s.io/queue-name: user-queue
+    kueue.x-k8s.io/walltime: "2h30m"
+spec:
+  parallelism: 2
+  completions: 2
+  suspend: true
+  template:
+    spec:
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: worker
+          image: registry.k8s.io/busybox:1.27.2
+          command: ["sh", "-c", "sleep 60"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 200Mi
+      restartPolicy: Never

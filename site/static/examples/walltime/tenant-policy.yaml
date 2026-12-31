@@ -1,0 +1,22 @@
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: WalltimePolicy
+metadata:
+  name: standard-tenant-queues
+spec:
+  enforcementMode: Enforce
+  targetSelector:
+    kind: LocalQueue
+    labelSelector:
+      matchLabels:
+        tier: standard
+  duration:
+    defaultSeconds: 14400          # 4h (required with maxPerJob/inFlightLimit)
+    maxSeconds: 172800             # 48h
+    gracePeriodSeconds: 300        # 5m validating ceiling
+    warningLeadTimeSeconds: 1800   # 30m pre-expiry warning
+  maxPerJob:
+    - name: nvidia.com/gpu
+      limitSeconds: 1382400        # 384 GPU-hours
+  inFlightLimit:
+    - name: nvidia.com/gpu
+      limitSeconds: 7372800        # 2048 GPU-hours per matched LocalQueue

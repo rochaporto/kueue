@@ -1,0 +1,14 @@
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: WalltimePolicy
+metadata:
+  name: cluster-queue-audit
+spec:
+  enforcementMode: Audit
+  targetRef:
+    kind: ClusterQueue
+    name: cluster-queue
+  duration:
+    defaultSeconds: 14400          # 4h
+    maxSeconds: 86400              # 24h
+    gracePeriodSeconds: 300        # 5m validating ceiling
+    warningLeadTimeSeconds: 1800   # 30m pre-expiry warning
