@@ -98,3 +98,100 @@ following command:
 ```shell
 kubectl apply -f team-a-batch-user-role-binding.yaml
 ```
+
+## Giving permissions for WalltimePolicies
+
+[WalltimePolicy](/docs/reference/kueue-alpha.v1alpha1/#kueue-x-k8s-io-v1alpha1-WalltimePolicy) (`Alpha`, enabled via the `WalltimePolicy` feature gate) is a **cluster-scoped** resource in the `kueue.x-k8s.io` API group (`walltimepolicies` and `walltimepolicies/status`). Because it is not yet bundled into the default `kueue-batch-admin-role` or `kueue-batch-user-role` aggregated ClusterRoles, create explicit least-privilege ClusterRoles as needed.
+
+{{% alert title="Warning" color="warning" %}}
+Grant write verbs (`create`, `update`, `patch`, `delete`) on `walltimepolicies` strictly to trusted cluster or batch administrators. A user with write access to `WalltimePolicy` can switch policies to `Audit` mode or configure `duration.overridePartitionMax: Allow` on a `WorkloadPriorityClass` policy.
+{{% /alert %}}
+
+### Managing WalltimePolicies (batch administrator)
+
+To grant batch administrators permissions to create, update, delete, and inspect `WalltimePolicy` objects and their status, create a `ClusterRole` (adding the `rbac.kueue.x-k8s.io/batch-admin: "true"` label automatically aggregates it into `kueue-batch-admin-role`, or you can bind it directly with a `ClusterRoleBinding`):
+
+```yaml
+# walltimepolicy-editor-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kueue-walltimepolicy-editor-role
+  labels:
+    rbac.kueue.x-k8s.io/batch-admin: "true"
+rules:
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies/status
+  verbs:
+  - get
+```
+
+To create the ClusterRole, save the preceding manifest and run the
+following command:
+
+```shell
+kubectl apply -f walltimepolicy-editor-role.yaml
+```
+
+### Viewing WalltimePolicies (batch user)
+
+Optionally, you can grant batch users read-only access to `walltimepolicies` and `walltimepolicies/status` so they can inspect effective walltime defaults, maximums, and conflict status without modifying policies. Because `WalltimePolicy` is cluster-scoped, bind this `ClusterRole` with a `ClusterRoleBinding`:
+
+```yaml
+# walltimepolicy-viewer-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kueue-walltimepolicy-viewer-role
+rules:
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - walltimepolicies/status
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: team-a-walltimepolicy-viewer-binding
+subjects:
+- kind: Group
+  name: team-a@example.com
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: kueue-walltimepolicy-viewer-role
+  apiGroup: rbac.authorization.k8s.io
+```
+
+To create the ClusterRole and ClusterRoleBinding, save the preceding manifest and run the
+following command:
+
+```shell
+kubectl apply -f walltimepolicy-viewer-role.yaml
+```
+
+For instructions on rolling out `WalltimePolicy` objects, see [Setup Walltime Policies](/docs/tasks/manage/setup_walltime_policy/).
