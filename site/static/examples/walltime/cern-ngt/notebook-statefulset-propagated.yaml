@@ -1,7 +1,13 @@
-# Child StatefulSet representation of a Kubeflow Notebook with per-Notebook
+# Child StatefulSet representation of a Kubeflow Notebook with
 # kueue.x-k8s.io/queue-name and kueue.x-k8s.io/walltime labels propagated onto
 # StatefulSet.metadata.labels (also directly runnable on Kind without Kubeflow
 # CRDs installed).
+#
+# In Kueue v0.10 (manageJobsWithoutQueueName: false), propagating
+# kueue.x-k8s.io/queue-name: default onto StatefulSet.metadata.labels is
+# required for Kueue to manage the child StatefulSet (omit
+# kueue.x-k8s.io/walltime to receive the 24h policy default, or set it for
+# custom durations up to the 7d cap).
 #
 # Important: place kueue.x-k8s.io/walltime ONLY on StatefulSet.metadata.labels
 # (never duplicate it on spec.template.metadata.labels). Kueue's StatefulSet

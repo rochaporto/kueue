@@ -13,7 +13,7 @@ spec:
     name: ngt-cohort
   duration:
     defaultSeconds: 86400          # 24h default when walltime label is omitted
-    maxSeconds: 604800             # 7d global cap (governs t4-gpu & CPU tiers)
+    maxSeconds: 1209600            # 14d Cohort safety ceiling (permits 14d deadline exceptions)
     gracePeriodSeconds: 300        # 5m validating ceiling on Pod terminationGracePeriodSeconds
     warningLeadTimeSeconds: 3600   # 1h pre-expiry WalltimeExpiringSoon Event
 ---
@@ -23,11 +23,16 @@ metadata:
   name: ngt-t4-tier-cap
 spec:
   enforcementMode: Audit
-  targetRef:
+  targetSelector:
     kind: ClusterQueue
-    name: t4-gpu
+    labelSelector:
+      matchExpressions:
+        - key: ngt-tier
+          operator: NotIn
+          values:
+            - b300
   duration:
-    maxSeconds: 604800             # 7d cap for standard T4 GPU and CPU tier
+    maxSeconds: 604800             # 7d cap for t4-gpu and any future unlabeled ClusterQueue
 ---
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: WalltimePolicy

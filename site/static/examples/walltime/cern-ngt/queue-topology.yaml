@@ -34,8 +34,9 @@ metadata:
   name: cpu-default
 spec: {}
 ---
-# Shared root Cohort governing global walltime defaults, grace period ceilings,
-# and pre-expiry warning lead times across all NGT hardware tiers.
+# Shared root Cohort governing global walltime defaults (24h), 14d safety
+# ceiling, grace period ceilings (5m), and pre-expiry warning lead times (1h)
+# across all NGT hardware tiers.
 # Cohort is served exclusively under kueue.x-k8s.io/v1alpha1
 # (apis/kueue/v1alpha1/cohort_types.go; config/components/crd/bases/kueue.x-k8s.io_cohorts.yaml).
 apiVersion: kueue.x-k8s.io/v1alpha1
@@ -44,7 +45,8 @@ metadata:
   name: ngt-cohort
 spec: {}
 ---
-# Standard GPU (T4) and CPU ClusterQueue (7d walltime cap via ngt-t4-tier-cap).
+# Standard GPU (T4) and CPU ClusterQueue (7d walltime cap via ngt-t4-tier-cap
+# targetSelector matching ngt-tier NotIn ["b300"]).
 apiVersion: kueue.x-k8s.io/v1beta1
 kind: ClusterQueue
 metadata:
@@ -75,10 +77,14 @@ spec:
               nominalQuota: 0
 ---
 # Scarce high-end GPU (B300) ClusterQueue (3d walltime cap via ngt-b300-tier-cap).
+# Label ngt-tier=b300 excludes b300-gpu from ngt-t4-tier-cap's targetSelector so
+# there is zero PolicyConflict.
 apiVersion: kueue.x-k8s.io/v1beta1
 kind: ClusterQueue
 metadata:
   name: b300-gpu
+  labels:
+    ngt-tier: b300
 spec:
   cohort: ngt-cohort
   namespaceSelector:
@@ -96,8 +102,11 @@ spec:
             - name: "nvidia.com/gpu"
               nominalQuota: 16
 ---
-# Default LocalQueue in the managed user namespace (auto-assigned when
-# LocalQueueDefaulting is enabled and kueue.x-k8s.io/queue-name is omitted).
+# Default LocalQueue in the managed user namespace.
+# In Kueue v0.10 (manageJobsWithoutQueueName: false), workloads bind to this
+# queue explicitly via metadata.labels["kueue.x-k8s.io/queue-name"]: "default"
+# (Kueue v0.11+ with v1beta2 LocalQueueDefaulting can bind unlabeled workloads
+# automatically).
 apiVersion: kueue.x-k8s.io/v1beta1
 kind: LocalQueue
 metadata:

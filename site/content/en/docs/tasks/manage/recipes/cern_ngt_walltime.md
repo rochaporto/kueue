@@ -22,31 +22,31 @@ The table below maps the 11 core and nice-to-have CERN NGT wall-clock requiremen
 | NGT Requirement Area | Production Need | Native Kueue Coverage | Recipe Disposition |
 | :--- | :--- | :--- | :--- |
 | **Declaring the limit** | Users set session or job lifetime at creation in hours or days (`"10h"`, `"3d"`). | `kueue.x-k8s.io/walltime: "10h"` / `"3d"` translated to `Workload.spec.maximumExecutionTimeSeconds`. | Covered natively |
-| **Defaults and caps** | Admin-configured default (`24h`) and max (`7d`), scoped globally, per workload class, or per queue; reject invalid values; warn when default is applied. | `WalltimePolicy` (`defaultSeconds: 86400`, `maxSeconds: 604800`) on `Cohort`, `ClusterQueue`, `LocalQueue`, or `WorkloadPriorityClass` + `AdmissionResponse.Warnings`. | Covered natively |
+| **Defaults and caps** | Admin-configured default (`24h`) and max (`7d`), scoped globally, per workload class, or per queue; reject invalid values; warn when default is applied. | `WalltimePolicy` (`defaultSeconds: 86400`, `maxSeconds: 604800` / `259200` / `1209600`) via `targetRef` or `targetSelector` on `Cohort`, `ClusterQueue`, `LocalQueue`, or `WorkloadPriorityClass` + `AdmissionResponse.Warnings`. | Covered natively |
 | **Clock semantics** | Execution time counted from session start; queued wait time excluded. | `spec.maximumExecutionTimeSeconds` counts cumulative `Admitted` time (excludes queued wait). | Covered (see [`Admitted` vs. `PodsReady` delta](#clock-semantics-and-suspendresume-accounting)) |
 | **Changes at run time** | Users extend or shorten running sessions up to `7d`; admins grant deadline exceptions beyond the standard cap. | Post-admission immutability is enforced in v1. Pre-declared `WorkloadPriorityClass` with `overridePartitionMax: Allow` covers planned deadline runs. | Partial (**v1 gap** — see [Pre-declared deadline exception QoS](#pre-declared-deadline-exception-qos-qos-deadline-exception) and [Honest v1 limitations](#honest-v1-limitations-clock-semantics-and-future-work)) |
 | **Before expiry** | Pre-expiry warning at configurable lead time via Kubernetes Event and pluggable notification channel. | `duration.warningLeadTimeSeconds` emits deduplicated `WalltimeExpiringSoon` Warning Events; `kueue_workload_walltime_remaining_seconds` drives Alertmanager webhook, Slack, or email routing. | Covered (via Alertmanager) |
 | **At expiry** | Graceful stop (`SIGTERM`, configurable grace period, then `SIGKILL`) with termination reason recorded. | Kueue evicts (`Evicted=True, Reason=MaximumExecutionTimeExceeded`); Pod runs `terminationGracePeriodSeconds` (validated against `duration.gracePeriodSeconds`). | Covered natively |
 | **Visibility** | Expiry timestamp and remaining time inspectable via `kubectl` and exported to Prometheus. | Static UTC `Workload.status.expiresAt` (RFC3339) + Prometheus gauge `kueue_workload_walltime_remaining_seconds`. | Covered natively |
-| **Workload coverage** | Plain `Pod`s (ContainerSSH), Kubeflow `Notebook`s, and Kueue batch `Job`s in opted-in namespaces. | Native `batch/job`, `pod`, and `statefulset` integrations + `managedJobsNamespaceSelector` + `LocalQueueDefaulting`. | Covered with **Notebook caveat** (`notebook-controller` drops arbitrary labels on child `StatefulSet`s) |
+| **Workload coverage** | Plain `Pod`s (ContainerSSH), Kubeflow `Notebook`s, and Kueue batch `Job`s in opted-in namespaces. | Native `batch/job`, `pod`, and `statefulset` integrations + `integrations.podOptions.namespaceSelector` + explicit `kueue.x-k8s.io/queue-name` labels in `v0.10` (`v0.11+` adds `v1beta2` `managedJobsNamespaceSelector` and `LocalQueueDefaulting`). | Covered with **Notebook caveat** (`v0.10` requires propagating `kueue.x-k8s.io/queue-name` onto child `StatefulSet`s; `v0.11+` `LocalQueueDefaulting` removes that need for default `24h` notebooks) |
 | **Dry-run mode *(nice-to-have)*** | Validate policy decisions before enabling destructive enforcement. | `WalltimePolicy.spec.enforcementMode: Audit` emits `[Audit]` warnings and `kueue_walltime_policy_decisions_total{mode="Audit"}` with zero mutations or denials. | Covered natively |
-| **Per-flavor lifetimes *(nice-to-have)*** | Tighter ceilings on scarce accelerators (for example, `3d` on B300 vs. `7d` on T4). | Separate per-tier `ClusterQueue`s (`b300-gpu` `3d` max, `t4-gpu` `7d` max) sharing a root `Cohort`. | Covered via queue topology (multi-flavor single-`ClusterQueue` caps deferred) |
+| **Per-flavor lifetimes *(nice-to-have)*** | Tighter ceilings on scarce accelerators (for example, `3d` on B300 vs. `7d` on T4). | Separate per-tier `ClusterQueue`s (`b300-gpu` `3d` max, `t4-gpu` `7d` max via `targetSelector`) sharing a root `Cohort`. | Covered via queue topology (multi-flavor single-`ClusterQueue` caps deferred) |
 | **Suspend / resume rule *(nice-to-have)*** | Deterministic execution-time accounting across suspension or preemption. | Kueue accumulates `Admitted` seconds across admit/evict cycles in `status.accumulatedPastExecutionTimeSeconds`. | Covered natively |
 
 ### Target architecture
 
 ```text
-Workloads in ngt-managed=true namespaces
+Workloads in ngt-managed=true namespaces (with kueue.x-k8s.io/queue-name label on v0.10)
   Batch Job / ContainerSSH Pod / Kubeflow Notebook (child StatefulSet)
         |
         v
-  Kueue Admission Webhooks (LocalQueueDefaulting + WalltimePolicy + ValidatingAdmissionPolicy)
+  Kueue Admission Webhooks (WalltimePolicy + ValidatingAdmissionPolicy)
         |
-        +---> LocalQueue: default / t4-queue  ---> ClusterQueue: t4-gpu   (7d max) --+
-        |                                                                             |---> Cohort: ngt-cohort
-        +---> LocalQueue: b300-queue          ---> ClusterQueue: b300-gpu (3d max) --+     (24h default, 5m grace, 1h warning)
+        +---> LocalQueue: default / t4-queue  ---> ClusterQueue: t4-gpu   (7d max via targetSelector) --+
+        |                                                                                               |---> Cohort: ngt-cohort
+        +---> LocalQueue: b300-queue          ---> ClusterQueue: b300-gpu (3d max, ngt-tier=b300)    --+     (24h default, 14d ceiling, 5m grace, 1h warning)
         |
-        +---> WorkloadPriorityClass: qos-deadline-exception (overridePartitionMax: Allow, guarded by VAP)
+        +---> WorkloadPriorityClass: qos-deadline-exception (14d max, overridePartitionMax: Allow, guarded by VAP)
         |
         v
   Admitted Workload -> status.expiresAt (RFC3339) -> T-1h WalltimeExpiringSoon Event & Alertmanager -> T=0 Evict (SIGTERM + 5m)
@@ -57,18 +57,22 @@ Workloads in ngt-managed=true namespaces
 Verify the following prerequisites before starting the rollout:
 
 - **Kubernetes cluster and `kubectl`:** A Kubernetes `v1.30+` cluster (required for GA `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy`). All manifests except the Kubeflow `Notebook` CR can also be verified directly on a CPU-only Kind cluster.
-- **Kueue installed with Alpha feature gates:** [Kueue installed](/docs/installation/) with `WalltimePolicy=true` and `LocalQueueDefaulting=true` enabled (either in `ControllerManager` `Configuration` or via `--feature-gates=WalltimePolicy=true,LocalQueueDefaulting=true`).
+- **Kueue installed with the `WalltimePolicy` feature gate:** [Kueue installed](/docs/installation/) with `--feature-gates=WalltimePolicy=true` passed to `kueue-controller-manager` on `v0.10`. (On Kueue `v0.11+`, you can optionally also enable `v1beta2` `LocalQueueDefaulting` and `managedJobsNamespaceSelector`.)
 - **Administrator RBAC:** Cluster-scoped permissions to manage `walltimepolicies`, `clusterqueues`, `cohorts`, `workloadpriorityclasses`, and `validatingadmissionpolicies` (see [Setup RBAC](/docs/tasks/manage/rbac/#giving-permissions-for-walltimepolicies)).
 - **Prometheus and Alertmanager (for Step 5):** Prometheus scraping Kueue metrics (see [Add metrics scraping for prometheus-operator](/docs/installation/#add-metrics-scraping-for-prometheus-operator)) and the `monitoring.coreos.com/v1` `PrometheusRule` CRD installed.
 
 ## Step 1: Configure Kueue integrations and namespace safety pre-flight
 
-To govern batch `Job`s, ContainerSSH plain `Pod`s, and Kubeflow `Notebook` child `StatefulSet`s without intercepting cluster system workloads, scope both `managedJobsNamespaceSelector` and `integrations.podOptions.namespaceSelector` strictly to namespaces carrying `ngt-managed: "true"`.
+To govern batch `Job`s, ContainerSSH plain `Pod`s, and Kubeflow `Notebook` child `StatefulSet`s on Kueue `v0.10` (`config.kueue.x-k8s.io/v1beta1`) without intercepting cluster system workloads:
+
+- Keep `manageJobsWithoutQueueName: false` so Kueue only manages workloads that explicitly carry `kueue.x-k8s.io/queue-name`.
+- Scope `integrations.podOptions.namespaceSelector` strictly to namespaces carrying `ngt-managed: "true"` so `kube-system`, `kueue-system`, and Kubeflow control-plane pods are never intercepted or suspended.
+- Pass `--feature-gates=WalltimePolicy=true` on the `kueue-controller-manager` CLI (feature gates are configured via CLI flags rather than `v1beta1` `Configuration` YAML in `v0.10`).
 
 {{< include "examples/walltime/cern-ngt/kueue-config.yaml" "yaml" >}}
 
 {{% alert title="Note" color="primary" %}}
-In Kueue `v0.10`, the StatefulSet framework name is `"statefulset"` and requires `"pod"` to be enabled alongside it (newer Kueue releases accept `"apps/statefulset"`). Keep `integrations.podOptions.namespaceSelector` aligned with `managedJobsNamespaceSelector` so plain `Pod`s and `StatefulSet` pods are only managed in opted-in user namespaces.
+In Kueue `v0.10`, the StatefulSet framework name is `"statefulset"` and requires `"pod"` to be enabled alongside it (newer Kueue releases accept `"apps/statefulset"`). Keep `integrations.podOptions.namespaceSelector` restricted to `ngt-managed: "true"` so plain `Pod`s and `StatefulSet` pods are only managed in opted-in user namespaces. On Kueue `v0.11+` (`config.kueue.x-k8s.io/v1beta2`), you can additionally adopt `managedJobsNamespaceSelector` and `LocalQueueDefaulting`—do not place those `v1beta2` keys in `v0.10` `v1beta1` `Configuration` YAML.
 {{% /alert %}}
 
 Apply the configuration to your Kueue controller ConfigMap (or Helm values) and wait for `kueue-controller-manager` to become ready:
@@ -120,9 +124,9 @@ Because per-flavor walltime overrides inside a single multi-flavor `ClusterQueue
 
 - **`Namespace` `ngt-alice`:** Labeled `ngt-managed: "true"` to opt into Kueue management.
 - **`ResourceFlavor`s (`b300-gpu`, `t4-gpu`, `cpu-default`):** Empty `spec: {}` works on CPU-only Kind clusters; uncomment `spec.nodeLabels` on production GPU clusters.
-- **`Cohort` `ngt-cohort`:** Served under `kueue.x-k8s.io/v1alpha1`. Anchors cluster-wide defaults (`24h` default, `5m` grace ceiling, `1h` warning lead time).
-- **`ClusterQueue`s (`t4-gpu` and `b300-gpu`):** Join `ngt-cohort` via `spec.cohort: ngt-cohort` and restrict access to `ngt-managed: "true"` namespaces.
-- **`LocalQueue`s (`default`, `t4-queue`, `b300-queue`):** `default` points to `t4-gpu` so workloads omitting `kueue.x-k8s.io/queue-name` (such as ContainerSSH Pods and Kubeflow Notebooks) are automatically bound when `LocalQueueDefaulting` is enabled.
+- **`Cohort` `ngt-cohort`:** Served under `kueue.x-k8s.io/v1alpha1`. Anchors cluster-wide defaults (`24h` default, `14d` Cohort safety ceiling, `5m` grace ceiling, `1h` warning lead time).
+- **`ClusterQueue`s (`t4-gpu` and `b300-gpu`):** Join `ngt-cohort` via `spec.cohort: ngt-cohort` and restrict access to `ngt-managed: "true"` namespaces. `b300-gpu` carries `metadata.labels["ngt-tier"]: "b300"` so `ngt-t4-tier-cap`'s `targetSelector` (`ngt-tier NotIn ["b300"]`) governs `t4-gpu` and any future unlabeled `ClusterQueue` with zero `PolicyConflict`.
+- **`LocalQueue`s (`default`, `t4-queue`, `b300-queue`):** `default` points to `t4-gpu`. On Kueue `v0.10` (`manageJobsWithoutQueueName: false`), workloads explicitly set `kueue.x-k8s.io/queue-name: default` (or `t4-queue`/`b300-queue`); on Kueue `v0.11+` with `v1beta2` `LocalQueueDefaulting`, workloads omitting `kueue.x-k8s.io/queue-name` can bind to `default` automatically.
 - **`WorkloadPriorityClass` `qos-deadline-exception`:** Pre-declared priority class (`value: 1000`) for admin-authorized long-running deadline workloads.
 
 {{< include "examples/walltime/cern-ngt/queue-topology.yaml" "yaml" >}}
@@ -185,10 +189,10 @@ validatingadmissionpolicybinding.admissionregistration.k8s.io/ngt-guard-deadline
 
 Never switch straight from legacy Kyverno policies and stop scripts to enforced Kueue walltime policies on a live cluster. Instead, run all four NGT `WalltimePolicy` objects in `enforcementMode: Audit` **alongside** your existing Kyverno rules and session-reaper scripts:
 
-- **`ngt-global-defaults` (`Cohort/ngt-cohort`):** `defaultSeconds: 86400` (`24h`), `maxSeconds: 604800` (`7d`), `gracePeriodSeconds: 300` (`5m`), `warningLeadTimeSeconds: 3600` (`1h`).
-- **`ngt-t4-tier-cap` (`ClusterQueue/t4-gpu`):** `maxSeconds: 604800` (`7d`).
+- **`ngt-global-defaults` (`Cohort/ngt-cohort`):** `defaultSeconds: 86400` (`24h`), `maxSeconds: 1209600` (`14d` Cohort safety ceiling), `gracePeriodSeconds: 300` (`5m`), `warningLeadTimeSeconds: 3600` (`1h`).
+- **`ngt-t4-tier-cap` (`targetSelector`: `ClusterQueue` matching `ngt-tier NotIn ["b300"]`):** `maxSeconds: 604800` (`7d` general cap governing `t4-gpu` and any future unlabeled `ClusterQueue` with zero `PolicyConflict`).
 - **`ngt-b300-tier-cap` (`ClusterQueue/b300-gpu`):** `maxSeconds: 259200` (`3d`).
-- **`ngt-deadline-exception-qos` (`WorkloadPriorityClass/qos-deadline-exception`):** `maxSeconds: 1209600` (`14d`), `overridePartitionMax: Allow`.
+- **`ngt-deadline-exception-qos` (`WorkloadPriorityClass/qos-deadline-exception`):** `maxSeconds: 1209600` (`14d`), `overridePartitionMax: Allow` (exempts `ClusterQueue`-level caps while remaining bounded by the `14d` Cohort safety ceiling).
 
 In `Audit` mode, Kueue evaluates the full policy hierarchy, returns `[Audit]` `AdmissionResponse.Warnings`, and increments `kueue_walltime_policy_decisions_total{mode="Audit"}` without mutating `spec.maximumExecutionTimeSeconds` or rejecting any submission.
 
@@ -248,11 +252,11 @@ Confirm all four cutover readiness checks pass before flipping to `Enforce`:
 1. **Zero `PolicyConflict` findings:** `kueue_walltime_policy_decisions_total{reason="PolicyConflict"}` is `0`.
 2. **Expected default rate:** Workloads triggering `action="default", reason="DefaultTime"` correspond to sessions that previously received the legacy Kyverno `24h` default.
 3. **Zero unexpected `MaxWall` or `GracePeriod` rejections:** Every workload triggering `action="reject"` either violates your intended `3d`/`7d` tier cap or sets `terminationGracePeriodSeconds > 300` and has been remediated.
-4. **Namespace onboarding verified:** Every namespace labeled `ngt-managed=true` contains a `LocalQueue` named `default` (namespaces without a `default` `LocalQueue` skip `LocalQueueDefaulting`).
+4. **Namespace onboarding verified:** Every namespace labeled `ngt-managed=true` contains a `LocalQueue` named `default`, and workloads carry `kueue.x-k8s.io/queue-name` (`v0.10` with `manageJobsWithoutQueueName: false` leaves unlabeled workloads unmanaged; `v0.11+` with `LocalQueueDefaulting` still requires a `default` `LocalQueue` in each managed namespace).
 
 ### Phase 3: Cut over to `Enforce` and retire legacy scripts
 
-`walltime-policies-enforce.yaml` mirrors `walltime-policies-audit.yaml` 1:1 in resource names, `targetRef`s, and numeric bounds, changing only `spec.enforcementMode` from `Audit` to `Enforce`:
+`walltime-policies-enforce.yaml` mirrors `walltime-policies-audit.yaml` 1:1 in resource names, targets (`targetRef` and `targetSelector`), and numeric bounds, changing only `spec.enforcementMode` from `Audit` to `Enforce`:
 
 {{< include "examples/walltime/cern-ngt/walltime-policies-enforce.yaml" "yaml" >}}
 
@@ -380,19 +384,14 @@ cannot specify both kueue.x-k8s.io/walltime and kueue.x-k8s.io/max-exec-time-sec
 
 ### Pre-declared deadline exception QoS (`qos-deadline-exception`)
 
-For planned runs that legitimately exceed the `b300-gpu` `3d` partition ceiling (for example, a pre-conference training run), an administrator authorizes the user's namespace and the user attaches `kueue.x-k8s.io/priority-class: qos-deadline-exception`.
+For planned runs that legitimately exceed the `b300-gpu` `3d` or `t4-gpu` `7d` partition ceilings (for example, a pre-conference training run), an administrator authorizes the user's namespace and the user attaches `kueue.x-k8s.io/priority-class: qos-deadline-exception`.
 
 {{< include "examples/walltime/cern-ngt/job-deadline-exception.yaml" "yaml" >}}
 
-{{% alert title="Important" color="warning" %}}
-**Interaction between `overridePartitionMax: Allow` and `Cohort.duration.maxSeconds`:** In Kueue `v1alpha1`, `duration.overridePartitionMax: Allow` excludes only the **`ClusterQueue`** policy's `maxSeconds` (`ngt-b300-tier-cap` `3d` and `ngt-t4-tier-cap` `7d`) from effective ceiling resolution. A `maxSeconds` set on the parent `Cohort` (`ngt-global-defaults`) still applies as an upper safety ceiling.
+{{% alert title="Note" color="primary" %}}
+**How `overridePartitionMax: Allow` interacts with the `Cohort` ceiling:** In Kueue `v1alpha1`, `duration.overridePartitionMax: Allow` excludes only the **`ClusterQueue`**-level `maxSeconds` (`ngt-b300-tier-cap` `3d` and `ngt-t4-tier-cap` `7d`) from effective ceiling resolution; a `maxSeconds` set on the parent `Cohort` (`ngt-global-defaults`) still applies as an upper safety ceiling.
 
-With `ngt-global-defaults` configured at `maxSeconds: 604800` (`7d`), `qos-deadline-exception` unlocks up to **`7d`** on `b300-gpu` (overriding the `3d` B300 cap). To allow full **`14d`** (`1209600s`) runs via `job-deadline-exception.yaml`, raise `ngt-global-defaults`'s `Cohort`-level `maxSeconds` to `1209600` (or omit `maxSeconds` on `ngt-global-defaults`, since `ngt-t4-tier-cap` and `ngt-b300-tier-cap` already enforce the `7d` and `3d` ceilings on standard workloads):
-
-```shell
-kubectl patch walltimepolicy ngt-global-defaults --type=merge \
-  -p '{"spec":{"duration":{"maxSeconds":1209600}}}'
-```
+Because `ngt-global-defaults` sets the `Cohort` safety ceiling to **`14d` (`1209600s`)** while `ngt-t4-tier-cap` (`targetSelector`: `ngt-tier NotIn ["b300"]`) enforces **`7d` (`604800s`)** on `t4-gpu` and any future unlabeled `ClusterQueue` and `ngt-b300-tier-cap` enforces **`3d` (`259200s`)** on `b300-gpu`, standard workloads stay capped at `7d`/`3d` and `job-deadline-exception.yaml` (`14d`) works **out of the box** without modifying `ngt-global-defaults`.
 {{% /alert %}}
 
 First verify that `exception-qos-guard.yaml` blocks unapproved self-escalation when `ngt-alice` lacks the approval label:
@@ -407,7 +406,7 @@ Expected output (denied by the `ValidatingAdmissionPolicy`):
 Error from server (Forbidden): error when creating "job-deadline-exception.yaml": jobs.batch "hlt-deadline-run-14d" is forbidden: ValidatingAdmissionPolicy 'ngt-guard-deadline-exception-qos' with binding 'ngt-guard-deadline-exception-qos-binding' denied request: qos-deadline-exception requires an admin-approved namespace (ngt.cern.ch/deadline-exception-allowed=true).
 ```
 
-Now authorize the namespace as an administrator (and ensure `ngt-global-defaults` permits `14d` as noted above), resubmit, and confirm `1209600` seconds (`14d`) is accepted:
+Now authorize the namespace as an administrator, resubmit, and confirm `1209600` seconds (`14d`) is accepted without clamping:
 
 ```shell
 kubectl label namespace ngt-alice ngt.cern.ch/deadline-exception-allowed=true
@@ -461,17 +460,19 @@ Two operational details for ContainerSSH sessions:
 
 ### Kubeflow `Notebook` (and child `StatefulSet` label-drop behavior)
 
-Standard upstream Kubeflow `notebook-controller` creates a child `StatefulSet` in the user's namespace **without copying arbitrary `Notebook.metadata.labels`** onto the child `StatefulSet`. Because Kueue governs the child `StatefulSet` rather than the `Notebook` CR directly, any `kueue.x-k8s.io/walltime` label placed solely on the `Notebook` CR is dropped by `notebook-controller`.
+Standard upstream Kubeflow `notebook-controller` creates a child `StatefulSet` in the user's namespace **without copying arbitrary `Notebook.metadata.labels`** onto the child `StatefulSet`. Because Kueue governs the child `StatefulSet` rather than the `Notebook` CR directly, any `kueue.x-k8s.io/*` label placed solely on the `Notebook` CR is dropped by `notebook-controller`.
+
+On Kueue `v0.10` (`manageJobsWithoutQueueName: false`), Kueue only reconciles a child `StatefulSet` when `kueue.x-k8s.io/queue-name: default` (or another `LocalQueue`) is propagated onto `StatefulSet.metadata.labels`—for example, via a small admission mutator or controller bridge owned by your Kubeflow deployment. (On Kueue `v0.11+` with `v1beta2` `LocalQueueDefaulting` enabled, child `StatefulSet`s in `ngt-managed=true` namespaces can bind to the `default` `LocalQueue` automatically without propagating `kueue.x-k8s.io/queue-name`.)
 
 This recipe supports two clear operational paths:
 
-#### Path A (Recommended default, zero Kubeflow patches): automatic `24h` default enforcement
+#### Path A (Default `24h` enforcement on `Notebook` sessions)
 
-With the `statefulset` integration and `LocalQueueDefaulting` enabled in Step 1, every Kubeflow `Notebook` created in an `ngt-managed=true` namespace produces a child `StatefulSet` that Kueue automatically binds to the namespace's `default` `LocalQueue` (`t4-gpu`) and bounds with the `24h` default (`86400s`) and `5m` grace ceiling—with **zero patches to `notebook-controller`**.
+Propagate `kueue.x-k8s.io/queue-name: default` onto the child `StatefulSet` in `v0.10` (or enable `v0.11+` `LocalQueueDefaulting`) and omit `kueue.x-k8s.io/walltime`. Kueue binds the child `StatefulSet` to the `default` `LocalQueue` (`t4-gpu`) and applies the `24h` default (`86400s`), `7d` cap, and `5m` grace ceiling automatically.
 
 {{< include "examples/walltime/cern-ngt/notebook-default-walltime.yaml" "yaml" >}}
 
-On a cluster with Kubeflow Notebooks installed, apply the `Notebook` and verify the child `StatefulSet`'s `Workload` received the `24h` (`86400s`) default:
+On a cluster with Kubeflow Notebooks installed (with `kueue.x-k8s.io/queue-name: default` propagated to the child `StatefulSet` on `v0.10`, or with `v0.11+` `LocalQueueDefaulting`), apply the `Notebook` and verify the child `StatefulSet`'s `Workload` received the `24h` (`86400s`) default:
 
 ```shell
 kubectl apply -f notebook-default-walltime.yaml
@@ -493,9 +494,9 @@ statefulset-alice-analysis-notebook-c9d0e         default   86400     2027-01-01
 When a Notebook reaches `MaximumExecutionTimeExceeded`, Kueue sets `Workload.spec.active = false` and terminates the Notebook Pod cleanly (`SIGTERM` + `terminationGracePeriodSeconds`) without entering a restart loop. The parent `Notebook` CR remains visible in the Kubeflow UI until the user stops or recreates the session.
 
 <details>
-<summary><strong>Path B (Optional bridge): Custom per-Notebook durations via label propagation onto the child <code>StatefulSet</code></strong></summary>
+<summary><strong>Path B: Custom per-Notebook durations via label propagation onto the child <code>StatefulSet</code></strong></summary>
 
-If users need custom per-Notebook durations (such as `"3d"` up to the `7d` cap) before upstream Kubeflow `notebook-controller` propagates `kueue.x-k8s.io/*` labels automatically, propagate `kueue.x-k8s.io/walltime` and `kueue.x-k8s.io/queue-name` from the `Notebook` CR onto the child `StatefulSet.metadata.labels` (for example, via a small admission mutator or controller bridge owned by your Kubeflow deployment).
+When users need custom per-Notebook durations (such as `"3d"` up to the `7d` cap)—and to bind child `StatefulSet`s on Kueue `v0.10`—propagate `kueue.x-k8s.io/queue-name` and `kueue.x-k8s.io/walltime` onto the child `StatefulSet.metadata.labels` (for example, via a small admission mutator or controller bridge owned by your Kubeflow deployment).
 
 Place `kueue.x-k8s.io/walltime` **only** on `StatefulSet.metadata.labels`—never duplicate it on `spec.template.metadata.labels`. Kueue's StatefulSet webhook translates it into `kueue.x-k8s.io/max-exec-time-seconds` and propagates that label onto the Pod template automatically.
 

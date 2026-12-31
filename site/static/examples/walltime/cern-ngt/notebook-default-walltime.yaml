@@ -1,15 +1,22 @@
-# Kubeflow Notebook CR illustrating zero-patch 24h default walltime enforcement.
+# Kubeflow Notebook CR illustrating 24h default walltime enforcement when
+# kueue.x-k8s.io/walltime is omitted.
 #
-# Why no kueue.x-k8s.io/walltime label is set on the Notebook CR itself:
+# Queue-name binding on Kueue v0.10 vs. v0.11+:
 # Standard Kubeflow notebook-controller creates a child StatefulSet in ngt-alice
-# without copying arbitrary Notebook.metadata.labels. Enabling Kueue's
-# statefulset integration together with LocalQueueDefaulting automatically binds
-# the child StatefulSet to the `default` LocalQueue and applies the 24h default
-# and 7d cap with zero Kubeflow controller patches.
+# without copying arbitrary Notebook.metadata.labels. In Kueue v0.10
+# (manageJobsWithoutQueueName: false), Kueue requires
+# kueue.x-k8s.io/queue-name: default to be propagated onto the child
+# StatefulSet's metadata.labels (for example, via a small admission mutator or
+# controller bridge; see notebook-statefulset-propagated.yaml). Once the child
+# StatefulSet carries kueue.x-k8s.io/queue-name: default (and omits
+# kueue.x-k8s.io/walltime), Kueue applies the 24h default and 7d cap.
+# On Kueue v0.11+ with v1beta2 LocalQueueDefaulting enabled, the child
+# StatefulSet can bind to the `default` LocalQueue automatically without
+# propagating kueue.x-k8s.io/queue-name.
 #
-# For per-Notebook custom walltime labels (e.g., "3d"), propagate
-# kueue.x-k8s.io/* labels onto the child StatefulSet's metadata.labels
-# (see notebook-statefulset-propagated.yaml).
+# For per-Notebook custom walltime labels (e.g., "3d"), propagate both
+# kueue.x-k8s.io/queue-name and kueue.x-k8s.io/walltime onto the child
+# StatefulSet's metadata.labels (see notebook-statefulset-propagated.yaml).
 apiVersion: kubeflow.org/v1
 kind: Notebook
 metadata:

@@ -17,13 +17,24 @@ limitations under the License.
 package recipes_test
 
 import (
+	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"
+	kueueconfig "sigs.k8s.io/kueue/pkg/config"
+	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/hierarchy/walltime"
+	walltimeutil "sigs.k8s.io/kueue/pkg/util/walltime"
 )
 
 func loadCERNNGTManifests(t *testing.T) map[string][]byte {
@@ -61,6 +72,26 @@ func mustReplace(t *testing.T, files map[string][]byte, name, oldStr, newStr str
 
 func TestCERNNGTRecipeManifests(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("locating repo root: %v", err)
+	}
+
+	// Verify kueue-config.yaml directly on disk with real pkg/config.Load
+	// (which uses serializer.EnableStrict and Kueue's own config validator).
+	cfgScheme, err := newKueueConfigScheme()
+	if err != nil {
+		t.Fatalf("building Kueue config scheme: %v", err)
+	}
+	cfgPath := filepath.Join(repoRoot, "site", "static", "examples", "walltime", "cern-ngt", kueueConfigFile)
+	_, loadedCfg, err := kueueconfig.Load(cfgScheme, cfgPath)
+	if err != nil {
+		t.Fatalf("pkg/config.Load(%s) failed: %v", cfgPath, err)
+	}
+	if loadedCfg.ManageJobsWithoutQueueName {
+		t.Errorf("%s: manageJobsWithoutQueueName = true, want false", kueueConfigFile)
+	}
 
 	files := loadCERNNGTManifests(t)
 
@@ -114,6 +145,307 @@ func TestCERNNGTRecipeManifests(t *testing.T) {
 	}
 }
 
+func resolvePolicyForHierarchy(
+	t *testing.T,
+	policies []kueuealpha.WalltimePolicy,
+	cohort *kueuealpha.Cohort,
+	cq *kueue.ClusterQueue,
+	lq *kueue.LocalQueue,
+	wpc *kueue.WorkloadPriorityClass,
+) walltime.EffectivePolicy {
+	t.Helper()
+
+	var hierarchy walltime.PolicyHierarchy
+	attach := func(kind kueuealpha.PolicyTargetKind, ns, name string, lbls map[string]string, dst **kueuealpha.WalltimePolicy) {
+		conflict, err := walltime.DetectTargetConflicts(policies, kind, ns, name, lbls)
+		if err != nil {
+			t.Fatalf("DetectTargetConflicts(%s/%s): %v", kind, name, err)
+		}
+		if conflict != nil {
+			hierarchy.Conflicts = append(hierarchy.Conflicts, *conflict)
+			return
+		}
+		for i := range policies {
+			matched, err := walltime.MatchesTarget(&policies[i], kind, ns, name, lbls)
+			if err != nil {
+				t.Fatalf("MatchesTarget(%s, %s/%s): %v", policies[i].Name, kind, name, err)
+			}
+			if matched {
+				p := policies[i]
+				*dst = &p
+				return
+			}
+		}
+	}
+
+	if cohort != nil {
+		var cohortPolicy *kueuealpha.WalltimePolicy
+		attach(kueuealpha.PolicyTargetKindCohort, "", cohort.Name, cohort.Labels, &cohortPolicy)
+		if cohortPolicy != nil {
+			hierarchy.Cohorts = append(hierarchy.Cohorts, cohortPolicy)
+		}
+	}
+	if cq != nil {
+		attach(kueuealpha.PolicyTargetKindClusterQueue, "", cq.Name, cq.Labels, &hierarchy.ClusterQueue)
+	}
+	if lq != nil {
+		attach(kueuealpha.PolicyTargetKindLocalQueue, lq.Namespace, lq.Name, lq.Labels, &hierarchy.LocalQueue)
+	}
+	if wpc != nil {
+		attach(kueuealpha.PolicyTargetKindWorkloadPriorityClass, "", wpc.Name, wpc.Labels, &hierarchy.WorkloadPriorityClass)
+	}
+
+	return walltime.ResolveEffectivePolicy(hierarchy)
+}
+
+func findJobByFile(t *testing.T, bundle *recipeBundle, file string) *batchv1.Job {
+	t.Helper()
+	for _, item := range bundle.jobs {
+		if item.file == file {
+			return item.obj
+		}
+	}
+	t.Fatalf("Job manifest %q not found in bundle", file)
+	return nil
+}
+
+func TestCERNNGTEffectivePolicyResolution(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
+
+	files := loadCERNNGTManifests(t)
+	bundle, err := validateRecipeFiles(files)
+	if err != nil {
+		t.Fatalf("validateRecipeFiles() failed:\n%v", err)
+	}
+
+	cohort := bundle.cohorts[cernNGTCohortName].obj
+	t4CQ := bundle.clusterQ[cernNGTGeneralQueueName].obj
+	b300CQ := bundle.clusterQ[cernNGTB300QueueName].obj
+	unlabeledCQ := &kueue.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cpu-batch",
+		},
+		Spec: kueue.ClusterQueueSpec{
+			Cohort: cernNGTCohortName,
+		},
+	}
+
+	exceptionJob := findJobByFile(t, bundle, deadlineExceptionFile)
+	overCapJob := findJobByFile(t, bundle, overCapJobFile)
+	defaultJob := findJobByFile(t, bundle, defaultWalltimeFile)
+
+	policySets := []struct {
+		name     string
+		mode     kueuealpha.EnforcementMode
+		policies map[string]sourcedObj[*kueuealpha.WalltimePolicy]
+	}{
+		{
+			name:     "Enforce",
+			mode:     kueuealpha.EnforcementModeEnforce,
+			policies: bundle.enforceWPs,
+		},
+		{
+			name:     "Audit",
+			mode:     kueuealpha.EnforcementModeAudit,
+			policies: bundle.auditWPs,
+		},
+	}
+
+	for _, ps := range policySets {
+		t.Run(ps.name, func(t *testing.T) {
+			policies := make([]kueuealpha.WalltimePolicy, 0, len(ps.policies))
+			for _, name := range sortedKeys(ps.policies) {
+				policies = append(policies, *ps.policies[name].obj)
+			}
+
+			t.Run("t4-gpu resolves to 24h default and 7d max without conflicts", func(t *testing.T) {
+				eff := resolvePolicyForHierarchy(t, policies, cohort, t4CQ, nil, nil)
+				if eff.HasConflicts() {
+					t.Fatalf("t4-gpu got unexpected PolicyConflicts: %+v", eff.Conflicts)
+				}
+				if eff.EnforcementMode != ps.mode {
+					t.Errorf("EnforcementMode = %q, want %q", eff.EnforcementMode, ps.mode)
+				}
+				if eff.DefaultSeconds == nil || eff.DefaultSeconds.Seconds != expectedDefaultSeconds {
+					t.Errorf("DefaultSeconds = %+v, want %d", eff.DefaultSeconds, expectedDefaultSeconds)
+				}
+				if eff.MaxSeconds == nil || eff.MaxSeconds.Seconds != expectedGeneralCapSeconds || eff.MaxSeconds.Source.PolicyName != "ngt-t4-tier-cap" {
+					t.Errorf("MaxSeconds = %+v, want %d from ngt-t4-tier-cap", eff.MaxSeconds, expectedGeneralCapSeconds)
+				}
+				if eff.GracePeriodSeconds == nil || eff.GracePeriodSeconds.Seconds != expectedGracePeriodSeconds {
+					t.Errorf("GracePeriodSeconds = %+v, want %d", eff.GracePeriodSeconds, expectedGracePeriodSeconds)
+				}
+				if eff.WarningLeadTimeSeconds == nil || eff.WarningLeadTimeSeconds.Seconds != expectedWarningLeadSeconds {
+					t.Errorf("WarningLeadTimeSeconds = %+v, want %d", eff.WarningLeadTimeSeconds, expectedWarningLeadSeconds)
+				}
+			})
+
+			t.Run("b300-gpu resolves to 24h default and 3d max without conflicts", func(t *testing.T) {
+				eff := resolvePolicyForHierarchy(t, policies, cohort, b300CQ, nil, nil)
+				if eff.HasConflicts() {
+					t.Fatalf("b300-gpu got unexpected PolicyConflicts: %+v", eff.Conflicts)
+				}
+				if eff.EnforcementMode != ps.mode {
+					t.Errorf("EnforcementMode = %q, want %q", eff.EnforcementMode, ps.mode)
+				}
+				if eff.DefaultSeconds == nil || eff.DefaultSeconds.Seconds != expectedDefaultSeconds {
+					t.Errorf("DefaultSeconds = %+v, want %d", eff.DefaultSeconds, expectedDefaultSeconds)
+				}
+				if eff.MaxSeconds == nil || eff.MaxSeconds.Seconds != expectedB300CapSeconds || eff.MaxSeconds.Source.PolicyName != "ngt-b300-tier-cap" {
+					t.Errorf("MaxSeconds = %+v, want %d from ngt-b300-tier-cap", eff.MaxSeconds, expectedB300CapSeconds)
+				}
+			})
+
+			t.Run("unlabeled third ClusterQueue under ngt-cohort resolves to 7d max without conflicts", func(t *testing.T) {
+				eff := resolvePolicyForHierarchy(t, policies, cohort, unlabeledCQ, nil, nil)
+				if eff.HasConflicts() {
+					t.Fatalf("unlabeled ClusterQueue got unexpected PolicyConflicts: %+v", eff.Conflicts)
+				}
+				if eff.EnforcementMode != ps.mode {
+					t.Errorf("EnforcementMode = %q, want %q", eff.EnforcementMode, ps.mode)
+				}
+				if eff.DefaultSeconds == nil || eff.DefaultSeconds.Seconds != expectedDefaultSeconds {
+					t.Errorf("DefaultSeconds = %+v, want %d", eff.DefaultSeconds, expectedDefaultSeconds)
+				}
+				if eff.MaxSeconds == nil || eff.MaxSeconds.Seconds != expectedGeneralCapSeconds || eff.MaxSeconds.Source.PolicyName != "ngt-t4-tier-cap" {
+					t.Errorf("MaxSeconds = %+v, want %d from ngt-t4-tier-cap", eff.MaxSeconds, expectedGeneralCapSeconds)
+				}
+			})
+
+			t.Run("job-deadline-exception.yaml resolves to 14d max and is admitted without clamping", func(t *testing.T) {
+				qName := exceptionJob.Labels[controllerconsts.QueueLabel]
+				lq := bundle.localQ[namespacedKey{namespace: exceptionJob.Namespace, name: qName}].obj
+				cq := bundle.clusterQ[string(lq.Spec.ClusterQueue)].obj
+				prioName := exceptionJob.Labels[controllerconsts.WorkloadPriorityClassLabel]
+				wpc := bundle.priorities[prioName].obj
+
+				eff := resolvePolicyForHierarchy(t, policies, cohort, cq, lq, wpc)
+				if eff.HasConflicts() {
+					t.Fatalf("deadline exception got unexpected PolicyConflicts: %+v", eff.Conflicts)
+				}
+				if !eff.OverridePartitionMax {
+					t.Fatalf("OverridePartitionMax = false, want true")
+				}
+				if eff.MaxSeconds == nil || eff.MaxSeconds.Seconds != expectedExceptionSeconds {
+					t.Fatalf("MaxSeconds = %+v, want %d (14d)", eff.MaxSeconds, expectedExceptionSeconds)
+				}
+
+				wtVal, hasWT := exceptionJob.Labels[controllerconsts.WalltimeLabel]
+				secs, _, err := walltimeutil.ResolveWalltimeLabelValues(wtVal, hasWT, "", false)
+				if err != nil || secs == nil {
+					t.Fatalf("ResolveWalltimeLabelValues(%q) = (%v, %v), want %d", wtVal, secs, err, expectedExceptionSeconds)
+				}
+				evalRes := walltime.EvaluateWorkload(eff, walltimeutil.WorkloadInput{
+					Namespace:                  exceptionJob.Namespace,
+					QueueName:                  qName,
+					PriorityClassName:          prioName,
+					RequestedWalltimeSeconds:   secs,
+					MaxTerminationGraceSeconds: exceptionJob.Spec.Template.Spec.TerminationGracePeriodSeconds,
+				})
+				if len(evalRes.Violations) != 0 {
+					t.Errorf("EvaluateWorkload() returned violations %+v, want none", evalRes.Violations)
+				}
+				if len(evalRes.AuditFindings) != 0 {
+					t.Errorf("EvaluateWorkload() returned audit findings %+v, want none", evalRes.AuditFindings)
+				}
+				if evalRes.DecisionOutcome != walltimeutil.DecisionOutcomeAllow {
+					t.Errorf("DecisionOutcome = %q, want %q", evalRes.DecisionOutcome, walltimeutil.DecisionOutcomeAllow)
+				}
+				if evalRes.EffectiveWalltimeSeconds == nil || *evalRes.EffectiveWalltimeSeconds != expectedExceptionSeconds {
+					t.Errorf("EffectiveWalltimeSeconds = %v, want %d (unclamped 14d)", evalRes.EffectiveWalltimeSeconds, expectedExceptionSeconds)
+				}
+			})
+
+			t.Run("job-over-cap-rejected.yaml violates 7d cap", func(t *testing.T) {
+				qName := overCapJob.Labels[controllerconsts.QueueLabel]
+				lq := bundle.localQ[namespacedKey{namespace: overCapJob.Namespace, name: qName}].obj
+				cq := bundle.clusterQ[string(lq.Spec.ClusterQueue)].obj
+				eff := resolvePolicyForHierarchy(t, policies, cohort, cq, lq, nil)
+				wtVal, hasWT := overCapJob.Labels[controllerconsts.WalltimeLabel]
+				secs, _, err := walltimeutil.ResolveWalltimeLabelValues(wtVal, hasWT, "", false)
+				if err != nil || secs == nil {
+					t.Fatalf("ResolveWalltimeLabelValues(%q) = (%v, %v)", wtVal, secs, err)
+				}
+				evalRes := walltime.EvaluateWorkload(eff, walltimeutil.WorkloadInput{
+					Namespace:                  overCapJob.Namespace,
+					QueueName:                  qName,
+					RequestedWalltimeSeconds:   secs,
+					MaxTerminationGraceSeconds: overCapJob.Spec.Template.Spec.TerminationGracePeriodSeconds,
+				})
+				if ps.mode == kueuealpha.EnforcementModeEnforce {
+					if evalRes.DecisionOutcome != walltimeutil.DecisionOutcomeDeny || len(evalRes.Violations) == 0 {
+						t.Errorf("Enforce evaluation = (outcome=%q, violations=%+v), want Deny with MaxWall violation", evalRes.DecisionOutcome, evalRes.Violations)
+					}
+				} else {
+					if len(evalRes.Violations) != 0 || len(evalRes.AuditFindings) == 0 {
+						t.Errorf("Audit evaluation = (violations=%+v, auditFindings=%+v), want 0 violations and >=1 audit finding", evalRes.Violations, evalRes.AuditFindings)
+					}
+				}
+			})
+
+			t.Run("job-default-walltime.yaml receives 24h default under Enforce and non-destructive audit under Audit", func(t *testing.T) {
+				qName := defaultJob.Labels[controllerconsts.QueueLabel]
+				lq := bundle.localQ[namespacedKey{namespace: defaultJob.Namespace, name: qName}].obj
+				cq := bundle.clusterQ[string(lq.Spec.ClusterQueue)].obj
+				eff := resolvePolicyForHierarchy(t, policies, cohort, cq, lq, nil)
+				evalRes := walltime.EvaluateWorkload(eff, walltimeutil.WorkloadInput{
+					Namespace:                  defaultJob.Namespace,
+					QueueName:                  qName,
+					MaxTerminationGraceSeconds: defaultJob.Spec.Template.Spec.TerminationGracePeriodSeconds,
+				})
+				if ps.mode == kueuealpha.EnforcementModeEnforce {
+					if evalRes.DefaultedWalltimeSeconds == nil || *evalRes.DefaultedWalltimeSeconds != expectedDefaultSeconds {
+						t.Errorf("DefaultedWalltimeSeconds = %v, want %d", evalRes.DefaultedWalltimeSeconds, expectedDefaultSeconds)
+					}
+				} else {
+					if evalRes.DefaultedWalltimeSeconds != nil {
+						t.Errorf("Audit mode mutated DefaultedWalltimeSeconds = %d, want nil", *evalRes.DefaultedWalltimeSeconds)
+					}
+					if len(evalRes.AuditFindings) == 0 {
+						t.Errorf("Audit mode returned 0 AuditFindings, want DefaultTime finding")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestCERNNGTRecipeDocumentation(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("locating repo root: %v", err)
+	}
+
+	docPath := filepath.Join(repoRoot, "site", "content", "en", "docs", "tasks", "manage", "recipes", "cern_ngt_walltime.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("reading recipe documentation %s: %v", docPath, err)
+	}
+	content := string(raw)
+
+	files := loadCERNNGTManifests(t)
+	for _, name := range sortedKeys(files) {
+		shortcode := fmt.Sprintf(`{{< include "examples/walltime/cern-ngt/%s" "yaml" >}}`, name)
+		if !strings.Contains(content, shortcode) {
+			t.Errorf("%s missing expected Hugo include shortcode %s", docPath, shortcode)
+		}
+	}
+	if got := strings.Count(content, `{{< include "examples/walltime/cern-ngt/`); got != len(files) {
+		t.Errorf("%s include shortcode count = %d, want %d", docPath, got, len(files))
+	}
+
+	staleSnippets := []string{
+		"kubectl patch walltimepolicy ngt-global-defaults",
+		"--feature-gates=WalltimePolicy=true,LocalQueueDefaulting=true",
+		"zero patches to `notebook-controller`",
+	}
+	for _, stale := range staleSnippets {
+		if strings.Contains(content, stale) {
+			t.Errorf("%s still contains stale v3 snippet %q", docPath, stale)
+		}
+	}
+}
+
 func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.WalltimePolicy, true)
 
@@ -144,8 +476,26 @@ func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 			name: "unknown field on Kueue Configuration rejected strictly",
 			mutate: func(t *testing.T, files map[string][]byte) {
 				mustReplace(t, files, "kueue-config.yaml",
-					"  LocalQueueDefaulting: true",
-					"  LocalQueueDefaulting: true\nunknownConfigKey: true")
+					"\nmanageJobsWithoutQueueName: false\n",
+					"\nmanageJobsWithoutQueueName: false\nunknownConfigKey: true\n")
+			},
+			wantErrPart: "strict decode of Kueue Configuration failed",
+		},
+		{
+			name: "v1beta2 featureGates rejected strictly on v1beta1 Configuration",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "kueue-config.yaml",
+					"\nmanageJobsWithoutQueueName: false\n",
+					"\nmanageJobsWithoutQueueName: false\nfeatureGates:\n  WalltimePolicy: true\n")
+			},
+			wantErrPart: "strict decode of Kueue Configuration failed",
+		},
+		{
+			name: "v1beta2 managedJobsNamespaceSelector rejected strictly on v1beta1 Configuration",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "kueue-config.yaml",
+					"\nmanageJobsWithoutQueueName: false\n",
+					"\nmanageJobsWithoutQueueName: false\nmanagedJobsNamespaceSelector:\n  matchLabels:\n    ngt-managed: \"true\"\n")
 			},
 			wantErrPart: "strict decode of Kueue Configuration failed",
 		},
@@ -210,6 +560,39 @@ func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 			wantErrPart: "duration.defaultSeconds = 43200, want 86400",
 		},
 		{
+			name: "Cohort maxSeconds != 1209600 detected",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "walltime-policies-audit.yaml", "maxSeconds: 1209600            # 14d Cohort safety ceiling", "maxSeconds: 604800             # 7d stale ceiling")
+				mustReplace(t, files, "walltime-policies-enforce.yaml", "maxSeconds: 1209600            # 14d Cohort safety ceiling", "maxSeconds: 604800             # 7d stale ceiling")
+			},
+			wantErrPart: "duration.maxSeconds = 604800, want 1209600",
+		},
+		{
+			name: "wrong targetSelector cap detected",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "walltime-policies-audit.yaml", "maxSeconds: 604800", "maxSeconds: 432000")
+				mustReplace(t, files, "walltime-policies-enforce.yaml", "maxSeconds: 604800", "maxSeconds: 432000")
+			},
+			wantErrPart: "duration.maxSeconds = 432000, want 604800",
+		},
+		{
+			name: "wrong targetSelector expression detected",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "walltime-policies-audit.yaml", "operator: NotIn", "operator: In")
+				mustReplace(t, files, "walltime-policies-enforce.yaml", "operator: NotIn", "operator: In")
+			},
+			wantErrPart: "targetSelector.labelSelector must match only ngt-tier NotIn",
+		},
+		{
+			name: "ClusterQueue b300-gpu missing ngt-tier label detected",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "queue-topology.yaml",
+					"  name: b300-gpu\n  labels:\n    ngt-tier: b300",
+					"  name: b300-gpu")
+			},
+			wantErrPart: "PolicyConflict",
+		},
+		{
 			name: "exception policy missing overridePartitionMax Allow detected",
 			mutate: func(t *testing.T, files map[string][]byte) {
 				mustReplace(t, files, "walltime-policies-audit.yaml", "overridePartitionMax: Allow", "overridePartitionMax: Never")
@@ -254,31 +637,31 @@ func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 			wantErrPart: `does not resolve to a declared ClusterQueue`,
 		},
 		{
-			name: "kube-system matched by managedJobsNamespaceSelector detected",
-			mutate: func(t *testing.T, files map[string][]byte) {
-				mustReplace(t, files, "kueue-config.yaml",
-					"managedJobsNamespaceSelector:\n  matchLabels:\n    ngt-managed: \"true\"",
-					"managedJobsNamespaceSelector: {}")
-			},
-			wantErrPart: "must NOT match kube-system",
-		},
-		{
 			name: "kube-system matched by podOptions namespaceSelector detected",
 			mutate: func(t *testing.T, files map[string][]byte) {
 				mustReplace(t, files, "kueue-config.yaml",
 					"    namespaceSelector:\n      matchLabels:\n        ngt-managed: \"true\"",
 					"    namespaceSelector: {}")
 			},
-			wantErrPart: "must NOT match kube-system",
+			wantErrPart: `should not match the "kube-system" namespace`,
 		},
 		{
-			name: "LocalQueueDefaulting feature gate disabled detected",
+			name: "unlabeled namespace matched by podOptions namespaceSelector detected",
 			mutate: func(t *testing.T, files map[string][]byte) {
 				mustReplace(t, files, "kueue-config.yaml",
-					"LocalQueueDefaulting: true",
-					"LocalQueueDefaulting: false")
+					"    namespaceSelector:\n      matchLabels:\n        ngt-managed: \"true\"",
+					"    namespaceSelector:\n      matchExpressions:\n        - key: kubernetes.io/metadata.name\n          operator: NotIn\n          values: [\"kube-system\", \"kueue-system\"]")
 			},
-			wantErrPart: "featureGates.LocalQueueDefaulting must be true",
+			wantErrPart: "must NOT match unlabeled-user-ns",
+		},
+		{
+			name: "manageJobsWithoutQueueName enabled detected",
+			mutate: func(t *testing.T, files map[string][]byte) {
+				mustReplace(t, files, "kueue-config.yaml",
+					"\nmanageJobsWithoutQueueName: false\n",
+					"\nmanageJobsWithoutQueueName: true\n")
+			},
+			wantErrPart: "manageJobsWithoutQueueName must be false",
 		},
 		{
 			name: "missing statefulset framework integration detected",
@@ -287,7 +670,7 @@ func TestCERNNGTRecipeValidatorDetectsViolations(t *testing.T) {
 					"    - \"statefulset\" # requires enabling pod integration\n",
 					"")
 			},
-			wantErrPart: `must include "statefulset" or "apps/statefulset"`,
+			wantErrPart: `must include "statefulset"`,
 		},
 		{
 			name: "user Namespace missing ngt-managed label detected",
