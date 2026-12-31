@@ -110,6 +110,10 @@ You can create the Pod using the following command:
 kubectl create -f kueue-pod.yaml
 ```
 
+{{% alert title="Note" color="primary" %}}
+To bound an interactive Pod's execution time with `kueue.x-k8s.io/walltime`, align `terminationGracePeriodSeconds` with policy ceilings, and watch `WalltimeExpiringSoon` events, see [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) and [Walltime Policy](/docs/concepts/walltime_policy/).
+{{% /alert %}}
+
 ## Running a group of Pods to be admitted together
 
 In order to run a set of Pods as a single unit, called Pod group, add the

@@ -59,6 +59,10 @@ Here is a sample Job with three Pods that just sleep for a few seconds.
 
 {{< include "examples/jobs/sample-job.yaml" "yaml" >}}
 
+{{% alert title="Note" color="primary" %}}
+To bound a Job's execution time using the `kueue.x-k8s.io/walltime` label, configure graceful checkpointing, and inspect `status.expiresAt` or `WalltimeExpiringSoon` events, see [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) and [Walltime Policy](/docs/concepts/walltime_policy/).
+{{% /alert %}}
+
 ## 2. Run the Job
 
 You can run the Job with the following command:

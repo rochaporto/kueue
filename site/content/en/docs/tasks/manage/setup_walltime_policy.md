@@ -8,7 +8,7 @@ description: >
 
 {{< feature-state state="alpha" for_version="v0.10" >}}
 
-This page shows how to enable and roll out [WalltimePolicy](/docs/reference/kueue-alpha.v1alpha1/#kueue-x-k8s-io-v1alpha1-WalltimePolicy) safely from `Audit` mode to `Enforce` mode, configure per-job (`maxPerJob`) and in-flight (`inFlightLimit`) resource-time quotas, grant `OverPartQOS` duration exceptions via `WorkloadPriorityClass`, set up Alertmanager rules, and troubleshoot or roll back policies.
+This page shows how to enable and roll out [WalltimePolicy](/docs/concepts/walltime_policy/) safely from `Audit` mode to `Enforce` mode, configure per-job (`maxPerJob`) and in-flight (`inFlightLimit`) resource-time quotas, grant `OverPartQOS` duration exceptions via `WorkloadPriorityClass`, set up Alertmanager rules, and troubleshoot or roll back policies.
 
 The intended audience for this page is a [batch administrator](/docs/tasks#batch-administrator).
 
@@ -179,7 +179,7 @@ kubectl get wp qos-long-running-training
 
 ## 4. Configure alerting and pre-expiry monitoring
 
-When `duration.warningLeadTimeSeconds` is set, Kueue emits a `WalltimeExpiringSoon` Kubernetes Warning Event on admitted Workloads once their remaining execution time falls within the lead-time window. To alert operators and teams proactively via Prometheus and Alertmanager, deploy a `PrometheusRule` backed by Kueue's [walltime Prometheus metrics](/docs/reference/metrics/#walltime-policy).
+When `duration.warningLeadTimeSeconds` is set, Kueue emits a `WalltimeExpiringSoon` Kubernetes Warning Event on admitted Workloads and their controller owners once their remaining execution time falls within the lead-time window. To alert operators and teams proactively via Prometheus and Alertmanager, deploy a `PrometheusRule` backed by Kueue's [walltime Prometheus metrics](/docs/reference/metrics/#walltime-policy).
 
 {{% alert title="Note" color="primary" %}}
 Applying the `PrometheusRule` manifest below requires the `monitoring.coreos.com/v1` `PrometheusRule` CRD (for example, installed via [Prometheus Operator](https://prometheus-operator.dev/) or `kube-prometheus-stack`) and Prometheus scraping enabled for Kueue (see [Add metrics scraping for prometheus-operator](/docs/installation/#add-metrics-scraping-for-prometheus-operator)).
@@ -239,6 +239,8 @@ If a newly enforced policy causes unexpected rejections or scheduling holds, rol
 
 ## What's next
 
+- Learn more about policy hierarchy, composition rules, and Slurm parity in [Walltime Policy concepts](/docs/concepts/walltime_policy/).
+- Share [Run Workloads with Walltime](/docs/tasks/run/run_with_walltime/) with cluster users for runnable `Job`, `JobSet`, `Pod`, and `StatefulSet` examples and checkpointing guidance.
 - Configure least-privilege RBAC for `walltimepolicies` in [Setup RBAC](/docs/tasks/manage/rbac/#giving-permissions-for-walltimepolicies).
 - Review the full `WalltimePolicy` schema in the [v1alpha1 API Reference](/docs/reference/kueue-alpha.v1alpha1/#kueue-x-k8s-io-v1alpha1-WalltimePolicy).
 - Check the `kueue.x-k8s.io/walltime` label rules in [Labels and Annotations](/docs/reference/labels-and-annotations/#kueuex-k8siowalltime).

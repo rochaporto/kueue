@@ -51,6 +51,12 @@ A mechanism allowing internal or external components to influence the timing of 
 A mechanism allowing to schedule Workloads optimizing Pod placement for
 network throuput between the Pods.
 
+### [Walltime Policy](/docs/concepts/walltime_policy)
+
+A cluster-scoped policy that governs workload execution-time defaults, maximum
+ceilings, per-job resource-time caps, and in-flight resource-time quotas across
+Kueue's hierarchy.
+
 ## Glossary
 
 ### Quota Reservation
